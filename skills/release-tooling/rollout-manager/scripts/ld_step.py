@@ -31,6 +31,8 @@ class Uncertain(Exception):
 
 
 def _ids(norm, new_value):
+    if not isinstance(new_value, bool) or not all(isinstance(v["value"], bool) for v in norm["variations"]):
+        raise rm_common.UsageError("only boolean flags with a boolean new-path variation are supported")
     new = [v["id"] for v in norm["variations"] if v["value"] == new_value]
     old = [v["id"] for v in norm["variations"] if v["value"] != new_value]
     if len(new) != 1 or len(old) != 1:
@@ -165,6 +167,8 @@ def _authorise(s, folder, before, *, to_pct, how, quote, owner_id, decide, clock
         raise Refused("a write to another environment needs --how go")
     if how == "go" and not (quote or "").strip():
         raise Refused("a go step needs the user's words in --quote")
+    if how == "off" and s.config.get("flag_off_grant") is not True and not (quote or "").strip():
+        raise Refused("an off step needs the user's words in --quote when flag_off_grant is not true")
     lease = s.state.get("lease")
     if not s.override and how != "off" and (not lease or lease["owner_id"] != owner_id):
         raise Refused("this session does not hold the rollout's lease")

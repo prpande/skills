@@ -43,7 +43,8 @@ class StepBase(unittest.TestCase):
     def step(self, folder, ld, to, version=5, how="go", **kw):
         kw.setdefault("comment", "10% -> 25%, go 7 Dec")
         kw.setdefault("owner_id", OWNER)
-        return ld_step.step(folder, to, expect_version=version, how=how, quote="go",
+        quote = kw.pop("quote", "go")
+        return ld_step.step(folder, to, expect_version=version, how=how, quote=quote,
                             run=ld, ldcli="ldcli", clock=clock, **kw)
 
 
@@ -294,6 +295,50 @@ class OffAndBucketingTests(StepBase):
         norm = ld_state.normalise(flag, ENV)
         with self.assertRaises(rm_common.UsageError):
             ld_step.build_instruction(norm, fakes.example_config()["flag"], 25)
+
+    def test_two_variation_string_flag_is_refused_before_any_write(self):
+        flag = fakes.flag_json(fallthrough_pct=10)
+        for variation, text in zip(flag["variations"], ("on", "off")):
+            variation["value"] = text
+        config = fakes.example_config()
+        config["flag"]["new_path_variation"] = "on"
+        with self.assertRaises(rm_common.UsageError):
+            ld_step.build_instruction(ld_state.normalise(flag, ENV), config["flag"], 25)
+        folder = self.folder(config=config, state=self.state_at(10))
+        ld = fakes.FakeLd(flag)
+        with self.assertRaises(rm_common.UsageError):
+            self.step(folder, ld, 25)
+        self.assertEqual(ld.updates, [])
+
+    def test_off_without_grant_needs_a_quote(self):
+        config = fakes.example_config()
+        config["flag_off_grant"] = False
+        folder = self.folder(config=config, state=self.state_at(30))
+        for quote in (None, "", "  "):
+            with self.subTest(quote=quote):
+                ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=30))
+                code, result = self.step(folder, ld, 0, how="off", comment="flag-off", quote=quote)
+                self.assertEqual(code, 1, result)
+                self.assertIn("quote", result["reason"])
+                self.assertEqual(ld.updates, [])
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=30))
+        code, result = self.step(folder, ld, 0, how="off", comment="flag-off", quote="turn it off")
+        self.assertEqual(code, 0, result)
+
+    def test_off_with_absent_grant_needs_a_quote(self):
+        config = fakes.example_config()
+        del config["flag_off_grant"]
+        folder = self.folder(config=config, state=self.state_at(30))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=30))
+        code, result = self.step(folder, ld, 0, how="off", comment="flag-off", quote=None)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(ld.updates, [])
+
+    def test_off_under_the_grant_needs_no_quote(self):
+        folder = self.folder(state=self.state_at(30))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=30))
+        code, result = self.step(folder, ld, 0, how="off", comment="flag-off", quote=None)
+        self.assertEqual(code, 0, result)
 
     def test_outside_edits_beside_the_moving_rule_exit_2(self):
         def reorder(env):

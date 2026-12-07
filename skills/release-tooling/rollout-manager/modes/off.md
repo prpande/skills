@@ -23,6 +23,8 @@ report-only. Those never trigger `off` without the user's words.
    python "<skill>/scripts/ld_step.py" step --folder <f> --to 0 --expect-version <live version>
      --comment "flag-off: <hard verdict at <window end Z> | go: \"<quote>\">" --how off [--quote "<quote>"]
    ```
+   `--quote` is optional only under the grant; without `"flag_off_grant": true`
+   the script refuses `off` unless `--quote` holds the user's words.
 3. Act on the exit code the same way as `modes/step.md`.
 4. Once the write is verified, run
    `rollout_state.py open-trip --kind flag-off --summary "<reason>"` and push

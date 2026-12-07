@@ -27,6 +27,9 @@ parts and writes what it decided into the check report.
      in the interval (`n_source` empty or 0) gives `thin`, whatever `min_n` is.
      Errors at 2+ sites give `hard` even when the `n_source` query is
      unavailable or rejected; the total and rate are then reported as unknown.
+     Likewise, once `hard` is established, an exclusion-count query that is
+     unavailable or rejected does not undo it; that exclusion is listed with
+     a null count and its own error.
 2. **Wrong-host backstop** (`role: wrong_host`). A host whose 503s or
    network errors are above half its flag-path calls, with n ≥ `min_n`,
    gives `hard`. A wrong host fails everything. With no failing host in

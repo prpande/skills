@@ -286,6 +286,31 @@ class HardTests(unittest.TestCase):
         self.assertIsNone(result["excluded"][0]["count"])
         self.assertIn("unavailable", result["excluded"][0]["error"])
 
+    def test_exclusion_count_rejected_keeps_hard_verdict(self):
+        rows = self.rows({"s1": 1, "s2": 1})
+
+        def query_fn(query):
+            if "AND (a = 1)" in query:
+                raise rm_common.UsageError("newrelic rejected the query")
+            return rows(query, T, T + H)
+        result = nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=self.exclusion_cfg(),
+                                  query_fn=query_fn)
+        self.assertTrue(result["hard"])
+        self.assertEqual(result["result"], "fail")
+        self.assertIsNone(result["excluded"][0]["count"])
+        self.assertIn("rejected", result["excluded"][0]["error"])
+
+    def test_exclusion_count_rejected_without_hard_is_usage_error(self):
+        rows = self.rows({"s1": 1})
+
+        def query_fn(query):
+            if "AND (a = 1)" in query:
+                raise rm_common.UsageError("newrelic rejected the query")
+            return rows(query, T, T + H)
+        with self.assertRaises(rm_common.UsageError):
+            nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=self.exclusion_cfg(),
+                             query_fn=query_fn)
+
     def test_exclusion_count_unavailable_without_hard_is_unavailable(self):
         nr = fakes.FakeNr(self.rows({"s1": 1}))
         nr.fail_on = "AND (a = 1)"

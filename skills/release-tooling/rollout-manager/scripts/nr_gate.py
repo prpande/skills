@@ -203,10 +203,11 @@ def errors_check(gate, since, until, *, config, query_fn):
     for e in exclusions:
         try:
             excluded_count = _errors_source(gate, src, since, until, query_fn, f" AND ({e['where']})")["value"] or 0
-        except rm_common.Unavailable as error:
+        except (rm_common.Unavailable, rm_common.UsageError) as error:
             if not hard:
                 raise
-            excluded.append({"reason": e["reason"], "count": None, "error": f"newrelic unavailable: {error}"})
+            problem = "rejected" if isinstance(error, rm_common.UsageError) else "unavailable"
+            excluded.append({"reason": e["reason"], "count": None, "error": f"newrelic {problem}: {error}"})
         else:
             excluded.append({"reason": e["reason"], "count": excluded_count})
     threshold = gate.get("threshold", 0)
