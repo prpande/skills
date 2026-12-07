@@ -15,6 +15,7 @@ User-level Claude Code skills maintained by @prpande.
 | [`squad-learnings`](./skills/team-tooling/squad-learnings/SKILL.md) | Per-machine ledger of engineering learnings, captured as they happen; `install` wires proactive capture into the user's global CLAUDE.md, `review` compiles a quarter-half readout. Works on a bare Claude Code install. |
 | [`contribution-log`](./skills/career-tooling/contribution-log/SKILL.md) | Local-first record of what the user delivered, captured at milestone moments; window-based `review` (week/month/cycle/quarter/year) with opt-in GitHub/ADO/Notion/Slack enrichment, and a `promo` mode for annual-review and promotion packages. |
 | [`human-reply`](./skills/team-tooling/human-reply/SKILL.md) | Draft, rewrite, or audit a Slack, GitHub, or Notion message in the user's own voice. A guided setup measures the user's real messages per channel, filters out AI-drafted ones, and writes a voice profile to the home folder. Text only, never posts. |
+| [`bug-filer`](./skills/team-tooling/bug-filer/SKILL.md) | File an Azure DevOps Bug in the owning team's area, written in that area's own style, after the user reviews the full draft; then draft a short Slack ask that links it. Keeps a local ledger and reports filed bugs' movement on demand (`/bug-filer status`). |
 
 ## Supporting library
 
@@ -37,6 +38,8 @@ Standalone prompts you can paste into a Claude conversation — no install step.
 - [2026-04-22 design-coverage platform-agnostic implementation plan](./docs/superpowers/plans/2026-04-22-design-coverage-platform-agnostic.md)
 - [2026-09-16 human-reply design](./docs/superpowers/specs/2026-09-16-human-reply-design.md)
 - [2026-09-16 human-reply implementation plan](./docs/superpowers/plans/2026-09-16-human-reply.md)
+- [2026-12-06 bug-filer design](./docs/superpowers/specs/2026-12-06-bug-filer-design.md)
+- [2026-12-07 bug-filer implementation plan](./docs/superpowers/plans/2026-12-07-bug-filer.md)
 
 ## Installation
 
@@ -53,6 +56,7 @@ ln -s "$PWD/skills/api-tooling/api-e2e"                  "$HOME/.claude/skills/a
 ln -s "$PWD/skills/team-tooling/squad-learnings"         "$HOME/.claude/skills/squad-learnings"
 ln -s "$PWD/skills/career-tooling/contribution-log"      "$HOME/.claude/skills/contribution-log"
 ln -s "$PWD/skills/team-tooling/human-reply"             "$HOME/.claude/skills/human-reply"
+ln -s "$PWD/skills/team-tooling/bug-filer"               "$HOME/.claude/skills/bug-filer"
 ```
 
 On Windows with Git Bash, use `cmd //c mklink /D` or copy:
@@ -68,6 +72,7 @@ cp -r skills/api-tooling/api-e2e                  "$HOME/.claude/skills/api-e2e"
 cp -r skills/team-tooling/squad-learnings         "$HOME/.claude/skills/squad-learnings"
 cp -r skills/career-tooling/contribution-log      "$HOME/.claude/skills/contribution-log"
 cp -r skills/team-tooling/human-reply             "$HOME/.claude/skills/human-reply"
+cp -r skills/team-tooling/bug-filer               "$HOME/.claude/skills/bug-filer"
 ```
 
 After installation, restart your Claude Code session. The skills appear in
