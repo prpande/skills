@@ -105,6 +105,11 @@ class LintTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertEqual(ado_bug.lint(prose(f'see <a href="{url}">this</a>')).errors, [])
 
+    def test_credential_in_url_fragment_is_error(self):
+        errors = ado_bug.lint(prose('see <a href="https://x.example/cb#access_token=abc">this</a>')).errors
+        self.assertEqual(len(errors), 1, errors)
+        self.assertEqual(ado_bug.lint(prose('see <a href="https://x.example/doc#retry-policy">this</a>')).errors, [])
+
     def test_function_key_with_plus_is_error(self):
         key = "aB3+dE5fG7hJ9kL1mN3pQ5rS7tV9wX1yZ3bC5dF7gH9j=="
         result = ado_bug.lint(body(extra=f'<a href="https://fn.example/api/run?code={key}">log</a>'))
@@ -289,6 +294,13 @@ class DraftTests(unittest.TestCase):
         for key, value in (("related", [101, "102"]), ("parent", "77"), ("parent", None), ("pbi", None), ("pbi", 5)):
             with self.subTest(key=key, value=value):
                 self.assertEqual(ado_bug.validate_draft(draft(**{key: value})), [])
+
+    def test_text_fields_must_be_strings(self):
+        for key in ("org", "project", "title", "area", "iteration", "repro_steps_html"):
+            for value in (5, ["x"], {"a": 1}):
+                with self.subTest(key=key, value=value):
+                    errors = ado_bug.validate_draft(draft(**{key: value}))
+                    self.assertIn(f"{key} must be text", errors)
 
     def test_title_dash_rejected(self):
         for dash in ("\u2014", "\u2013"):
@@ -483,6 +495,29 @@ class LedgerTests(unittest.TestCase):
             ado_bug.upsert_entry(home, entry(1), timeout=3)
         self.assertEqual(len(calls), 3)
         self.assertEqual(len(ado_bug.read_ledger(home)), 1)
+
+    def test_permission_error_without_a_lock_file_times_out(self):
+        home = ado_bug.bug_filer_home()
+        real_open = os.open
+        outcome = []
+
+        def denied(path, *a, **k):
+            if str(path).endswith(".lock"):
+                raise PermissionError
+            return real_open(path, *a, **k)
+
+        def attempt():
+            try:
+                ado_bug.upsert_entry(home, entry(1), timeout=0.3)
+            except TimeoutError as e:
+                outcome.append(e)
+
+        with mock.patch.object(ado_bug.os, "open", denied):
+            worker = threading.Thread(target=attempt, daemon=True)
+            worker.start()
+            worker.join(5)
+        self.assertFalse(worker.is_alive(), "lock wait never reached its deadline")
+        self.assertEqual(len(outcome), 1)
 
     def test_permission_error_on_replace_is_retried(self):
         home = ado_bug.bug_filer_home()
@@ -1244,6 +1279,41 @@ class StatusRobustnessTests(AdoTestCase):
         self.assertEqual(code, 5)
         self.assertIn("#501", err)
         self.assertIn("#502 no change", out)
+
+    def test_local_failure_on_one_bug_does_not_stop_the_rest(self):
+        ado_bug.upsert_entry(self.home, entry(501, comments="x"))
+        ado_bug.upsert_entry(self.home, entry(502))
+        ado_bug.upsert_entry(self.home, entry(503))
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(501), item(502), item(503)]})
+        self.fake.on("GET", r"/comments\?", comments())
+        real_upsert = ado_bug.upsert_entry
+
+        def locked_for_502(home, row, **kw):
+            if row["id"] == "502":
+                raise TimeoutError("ledger lock held")
+            return real_upsert(home, row, **kw)
+
+        with mock.patch.object(ado_bug, "upsert_entry", locked_for_502):
+            code, out, err = self.run_main("status")
+        self.assertEqual(code, 5)
+        self.assertIn("#501", err)
+        self.assertIn("#502", err)
+        self.assertIn("#503 no change", out)
+
+    def test_corrupt_ledger_id_does_not_stop_later_groups(self):
+        ado_bug.upsert_entry(self.home, entry(501))
+        ado_bug.upsert_entry(self.home, {**entry(601, org="fabrikam", project="Gadgets"), "id": "abc"})
+        ado_bug.upsert_entry(self.home, entry(701, org="tailspin", project="Gizmos"))
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/contoso/Widgets/_apis/wit/workitems\?", {"value": [item(501)]})
+        self.fake.on("GET", r"/tailspin/Gizmos/_apis/wit/workitems\?", {"value": [item(701)]})
+        self.fake.on("GET", r"/comments\?", comments())
+        code, out, err = self.run_main("status")
+        self.assertEqual(code, 5)
+        self.assertIn("fabrikam/Gadgets", err)
+        self.assertIn("#501 no change", out)
+        self.assertIn("#701 no change", out)
 
     def test_comments_past_one_page_are_reported(self):
         ado_bug.upsert_entry(self.home, entry(501, comments="1"))

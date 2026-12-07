@@ -133,7 +133,7 @@ def _credential_problem(url: str) -> str | None:
         return "malformed URL"
     if "@" in parts.netloc:
         return "user info in URL"
-    for pair in re.split(r"[&;]", parts.query):
+    for pair in re.split(r"[&;]", f"{parts.query}&{parts.fragment}"):
         name, _, value = pair.partition("=")
         name, value = unquote(name), unquote(value)
         if name.lower() == "version" and AZURE_REPOS_COMMIT.match(value):
@@ -386,11 +386,11 @@ def ledger_lock(home: pathlib.Path, timeout: float | None = None, stale_after: f
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
-        except (FileExistsError, PermissionError):
-            if _break_stale_lock(lock, stale_after):
-                continue
+        except (FileExistsError, PermissionError) as e:
             if time.monotonic() > deadline:
                 raise TimeoutError(f"ledger lock held: {lock}") from None
+            if _break_stale_lock(lock, stale_after) and isinstance(e, FileExistsError):
+                continue
             time.sleep(0.05)
     try:
         os.write(fd, token.encode())
@@ -584,6 +584,7 @@ FIELDS = {"title": "System.Title", "area": "System.AreaPath", "iteration": "Syst
           "severity": "Microsoft.VSTS.Common.Severity", "priority": "Microsoft.VSTS.Common.Priority",
           "tags": "System.Tags", "repro_steps_html": "Microsoft.VSTS.TCM.ReproSteps"}
 REQUIRED_DRAFT_KEYS = ("org", "project", "title", "area", "iteration", "severity", "tags", "repro_steps_html")
+TEXT_DRAFT_KEYS = ("org", "project", "title", "area", "iteration", "repro_steps_html")
 SEVERITIES = ("2 - High", "3 - Medium", "4 - Low")
 RELATED = "System.LinkTypes.Related"
 PARENT = "System.LinkTypes.Hierarchy-Reverse"
@@ -595,7 +596,8 @@ def _is_id(value) -> bool:
 
 
 def _draft_type_errors(draft: dict) -> list[str]:
-    errors = []
+    errors = [f"{key} must be text" for key in TEXT_DRAFT_KEYS
+              if draft.get(key) is not None and not isinstance(draft[key], str)]
     tags = draft.get("tags")
     if tags and not (isinstance(tags, list) and all(isinstance(t, str) and t.strip() for t in tags)):
         errors.append("tags must be a list of non-empty strings")
@@ -615,7 +617,7 @@ def validate_draft(draft: dict) -> list[str]:
     errors.extend(_draft_type_errors(draft))
     if isinstance(draft.get("title"), str) and DASH.search(draft["title"]):
         errors.append("title has an em or en dash")
-    if draft.get("repro_steps_html"):
+    if draft.get("repro_steps_html") and isinstance(draft["repro_steps_html"], str):
         errors.extend(lint(draft["repro_steps_html"]).errors)
     return errors
 
@@ -1051,7 +1053,7 @@ def _status_group(home: pathlib.Path, org: str, project: str, group: list[dict],
         tracked = [e for e in group
                    if not e.get("state") or state_category(e["state"], categories) not in CLOSED_CATEGORIES]
         items = {str(i["id"]): i for i in get_items(client, [int(e["id"]) for e in tracked])}
-    except AdoError as e:
+    except (AdoError, ValueError) as e:
         print(f"{org}/{project}: {e}", file=sys.stderr)
         return False
     for e in tracked:
@@ -1060,7 +1062,7 @@ def _status_group(home: pathlib.Path, org: str, project: str, group: list[dict],
             continue
         try:
             print("\n".join(_status_entry(home, client, e, items[e["id"]])))
-        except AdoError as err:
+        except (AdoError, OSError, ValueError) as err:
             print(f"#{e['id']} in {org}/{project}: {err}", file=sys.stderr)
             ok = False
     return ok
