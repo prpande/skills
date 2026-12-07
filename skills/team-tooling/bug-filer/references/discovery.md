@@ -69,9 +69,10 @@ From the accepted area's newest two or three bugs, copy:
 - the tag style (component tag spelling, extra tags);
 - whether Priority is set;
 - whether bugs carry a parent link;
-- the iteration habit, not the literal path. If the bugs sit at the area
-  root or a backlog node, use that. If they sit in sprints, resolve today's
-  sprint:
+- the iteration habit, not the literal path. Go by where most of the newest
+  three sit; a bug in a sprint may have been moved there after triage. Most
+  at the area root or a backlog node: use that. Most in sprints: resolve
+  today's sprint:
 
 ```bash
 python "$HOME/.claude/skills/bug-filer/scripts/ado_bug.py" iteration --org <org> --project <project> --team "<team>"
