@@ -1,0 +1,33 @@
+# off `<flag> [reason]`
+
+Sets the moving part to 0%. The flag stays on, so internal contexts keep the
+new path and the off variation is never served by accident.
+
+## When off may run
+
+Only in one of these cases:
+- **Under the grant:** a check returned `hard` and `config.json` has
+  `"flag_off_grant": true`. Run it without waiting, then report.
+- **On request:** the user's own words ask for it. Quote them.
+
+A trip, a latency regression, one site's errors or an extra failing is
+report-only. Those never trigger `off` without the user's words.
+
+## Do it
+
+1. Run `ld_state.py` and take the live version. This works even after an
+   outside change.
+2. Run:
+   ```
+   python "<skill>/scripts/ld_step.py" step --folder <f> --to 0 --expect-version <live version>
+     --comment "flag-off: <hard verdict at <window end Z> | go: \"<quote>\">" --how off [--quote "<quote>"]
+   ```
+3. Act on the exit code the same way as `modes/step.md`.
+4. Run `ld_served.py`. Ordinary contexts must now get the old path.
+5. Run `rollout_state.py open-trip --kind flag-off --summary "<reason>"`.
+   Push a notification, and report in one line with the evidence.
+6. **App flags:** say that devices pick up the change on their next flag
+   update or restart. When the rollback lag has been measured, give it.
+
+Turning the flag path back on is a `go` step (`modes/step.md`) to a
+percentage the user names. It is never automatic.
