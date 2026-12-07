@@ -41,13 +41,14 @@ def decide(folder, *, now_ms, live_version):
     cadence = rm_common.cadence_ms(config, current)
     plan = state.get("plan") or {}
     ceiling = min(config["ladder"].get("auto_ceiling", HARD_AUTO_CEILING), HARD_AUTO_CEILING)
-    since_flip = [c for c in state["checks"] if flip is not None and c["start"] >= flip]
+    newest = list({(c["start"], c["end"]): c for c in state["checks"]}.values())
+    since_flip = [c for c in newest if flip is not None and c["start"] >= flip]
     full = [c for c in since_flip if c["end"] - c["start"] >= cadence]
     last = max(full, key=lambda c: c["end"]) if full else None
     watched_from = flip
     if flip is not None and state["steps"][-1]["how"] == "adopted" and plan.get("approved_at"):
         watched_from = max(flip, plan["approved_at"])
-    measured = {"checks": [c for c in state["checks"] if rm_common.effective_verdict(c) != "thin"]}
+    measured = {"checks": [c for c in newest if rm_common.effective_verdict(c) != "thin"]}
     pending = rollout_state.due_windows(state, config, now_ms)
     pending = pending["expired"] + pending["due"]
     covered_until = max(state["last_end"], pending[-1][1]) if state.get("last_end") and pending else state.get("last_end")

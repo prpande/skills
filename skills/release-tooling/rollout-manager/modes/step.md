@@ -51,7 +51,9 @@ it exits 1.
      as it was before.
 4. Run `ld_served.py --config <f>/config.json`.
    - **0:** served values are as expected.
-   - **1:** report which contexts got what, open a trip with
+   - **1:** at 0%, this includes a sampled context outside the moving part (for
+     example individually targeted) that is still served the new path and is
+     not a listed internal context. Report which contexts got what, open a trip with
      `--kind served-mismatch` and push a notification.
    - **64 or 66:** the served check did not run (bad usage, or `ldcli` or the
      evaluate call failed). Report that the served values are unchecked,

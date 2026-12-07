@@ -147,6 +147,23 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(decision["allowed"])
         self.assertEqual(self.failing(decision), ["coverage_complete"])
 
+    def test_recheck_of_a_window_supersedes_the_earlier_record(self):
+        def recheck_thin(state):
+            last = state["checks"][-1]
+            state["checks"].append({**last, "verdict": "thin", "report": "recheck.md"})
+
+        decision = policy.decide(self.make(state_change=recheck_thin), now_ms=NOW, live_version=7)
+        self.assertFalse(decision["allowed"])
+        self.assertIn("coverage_complete", self.failing(decision))
+
+    def test_recheck_of_a_window_is_the_last_check(self):
+        def recheck_trip(state):
+            last = state["checks"][-1]
+            state["checks"].append({**last, "verdict": "trip", "report": "recheck.md"})
+
+        decision = policy.decide(self.make(state_change=recheck_trip), now_ms=NOW, live_version=7)
+        self.assertIn("last_check_clean", self.failing(decision))
+
     def test_no_automatic_step_right_after_off(self):
         def after_off(state):
             state["steps"][-1]["how"] = "off"

@@ -413,6 +413,40 @@ class AuthorityTests(StepBase):
         code, result = self.step(folder, ld, 0, how="off", comment="flag-off", owner_id=None)
         self.assertEqual(code, 0, result)
 
+    def test_state_lock_is_held_from_the_read_to_the_save(self):
+        for how, to, pct in (("go", 25, 10), ("off", 0, 10)):
+            with self.subTest(how=how):
+                folder = self.folder(state=self.state_at(pct))
+                ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=pct))
+                lock = pathlib.Path(f"{folder / 'state.json'}.lock")
+                seen = []
+
+                def run(argv, **kwargs):
+                    seen.append(lock.exists())
+                    return ld(argv, **kwargs)
+
+                real = rm_common.write_json_atomic
+
+                def write(path, obj, **kw):
+                    if pathlib.Path(path).name == "state.json":
+                        seen.append(lock.exists())
+                    return real(path, obj, **kw)
+
+                with mock.patch.object(rm_common, "write_json_atomic", write):
+                    code, result = ld_step.step(folder, to, expect_version=5, how=how, quote="go",
+                                                comment="c", owner_id=OWNER, run=run, ldcli="ldcli", clock=clock)
+                self.assertEqual(code, 0, result)
+                self.assertTrue(seen and all(seen), seen)
+                self.assertFalse(lock.exists())
+
+    def test_step_refused_while_another_process_holds_the_state_lock(self):
+        folder = self.folder(state=self.state_at(10))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10))
+        with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0.2), rm_common.state_lock(folder / "state.json"):
+            code, result = self.step(folder, ld, 25)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(ld.updates, [])
+
     def test_go_needs_quote(self):
         folder = self.folder(state=self.state_at(10))
         ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10))

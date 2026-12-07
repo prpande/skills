@@ -26,7 +26,7 @@ parts and writes what it decided into the check report.
      the gate's `threshold` (0 by default) gives a trip. No flag-path rows
      in the interval (`n_source` empty or 0) gives `thin`, whatever `min_n` is.
      Errors at 2+ sites give `hard` even when the `n_source` query is
-     unavailable; the total and rate are then reported as unknown.
+     unavailable or rejected; the total and rate are then reported as unknown.
 2. **Wrong-host backstop** (`role: wrong_host`). A host whose 503s or
    network errors are above half its flag-path calls, with n ≥ `min_n`,
    gives `hard`. A wrong host fails everything. With no failing host in

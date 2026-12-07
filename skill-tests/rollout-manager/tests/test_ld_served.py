@@ -154,6 +154,21 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(out["sample"]["considered"], 100)
 
+    def test_off_fails_when_a_sampled_context_is_targeted_to_the_new_path(self):
+        cfg = self.config()
+        flag = fakes.flag_json(fallthrough_pct=0, rules=[fakes.rule("r-and", variation=1)])
+
+        def evaluate(context):
+            if context["key"] == "i-1":
+                return True, "TARGET_MATCH", ""
+            if context["key"] == "s-3":
+                return True, "TARGET_MATCH", ""
+            return False, "FALLTHROUGH", ""
+
+        code, out = self.run_main(cfg, fakes.FakeLd(flag, evaluator=evaluate))
+        self.assertEqual(code, 1, out)
+        self.assertEqual(out["strays_on_new_path"], ["s-3"])
+
     def test_sample_override_limits_contexts(self):
         ld = fakes.FakeLd(self.flag(), evaluator=evaluator(2))
         code, out = self.run_main(self.config(), ld, extra=["--sample", "20"])

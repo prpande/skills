@@ -159,15 +159,21 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms):
     considered = [s for s in sampled if _reaches_moving_part(s, flag_cfg["moving_part"])]
     hits = sum(s["value"] == new_value for s in considered)
     sample_ok = share_ok(hits, len(considered), pct)
-    ok = all(c["ok"] for c in internal + excluded) and sample_ok
-    summary = {"pct": pct, "internal": internal, "excluded": excluded,
+    exempt_keys = {e["key"] for e in config["contexts"].get("internal", [])}
+    strays = [s["key"] for s in sampled
+              if pct <= 0 and s["value"] == new_value and s["key"] not in exempt_keys
+              and not _reaches_moving_part(s, flag_cfg["moving_part"])]
+    ok = all(c["ok"] for c in internal + excluded) and sample_ok and not strays
+    summary = {"pct": pct, "internal": internal, "excluded": excluded, "strays_on_new_path": strays,
                "sample": {"n": len(sampled), "considered": len(considered), "hits": hits,
                           "share": hits / len(considered) if considered else None, "ok": sample_ok,
                           "detects_zero": sees_zero_hits(len(considered), pct)},
                "ok": ok}
     note = "" if pct <= 0 or sees_zero_hits(len(considered), pct) else "; too few contexts to tell zero hits from a correct step"
     rm_common.emit(summary, f"{'as expected' if ok else 'NOT as expected'}: {hits}/{len(considered)} "
-                            f"sampled contexts on the new path at {pct:g}%{note}")
+                            f"sampled contexts on the new path at {pct:g}%{note}"
+                            + (f"; {len(strays)} sampled contexts outside the moving part still on the new path"
+                               if strays else ""))
     return 0 if ok else 1
 
 

@@ -192,10 +192,11 @@ def errors_check(gate, since, until, *, config, query_fn):
     hard_by_sites = len(sites) >= hard_cfg["min_sites"]
     try:
         total = run_source(gate["n_source"], since, until, query_fn=query_fn)["value"] or 0
-    except rm_common.Unavailable:
+    except (rm_common.Unavailable, rm_common.UsageError) as error:
         if not hard_by_sites:
             raise
         total = None
+        denominator_problem = "rejected" if isinstance(error, rm_common.UsageError) else "unavailable"
     rate_pct = count / total * 100 if total else 0.0
     hard = hard_by_sites or rate_pct > hard_cfg["max_rate_pct"]
     excluded = []
@@ -216,7 +217,7 @@ def errors_check(gate, since, until, *, config, query_fn):
     else:
         outcome = "fail" if count > threshold else "pass"
     detail = (f"{count} countable errors at {len(sites)} sites, flag-path total and rate unknown: "
-              "denominator query unavailable" if total is None else
+              f"denominator query {denominator_problem}" if total is None else
               f"{count} countable errors at {len(sites)} sites, {rate_pct:.3f}% of {total} flag-path rows")
     return _result(gate, outcome, count, threshold, total, detail, hard=hard, sites=sites, excluded=excluded)
 

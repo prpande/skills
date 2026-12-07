@@ -244,6 +244,29 @@ class HardTests(unittest.TestCase):
         self.assertIsNone(result["n"])
         self.assertIn("unknown", result["detail"])
 
+    def test_denominator_rejected_keeps_site_based_hard(self):
+        rows = self.rows({"s1": 1, "s2": 1})
+
+        def query_fn(query):
+            if "WHERE flag" in query:
+                raise rm_common.UsageError("newrelic rejected the query")
+            return rows(query, T, T + H)
+        result = nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn)
+        self.assertTrue(result["hard"])
+        self.assertEqual(result["result"], "fail")
+        self.assertIsNone(result["n"])
+        self.assertIn("unknown", result["detail"])
+
+    def test_denominator_rejected_without_hard_is_usage_error(self):
+        rows = self.rows({"s1": 1})
+
+        def query_fn(query):
+            if "WHERE flag" in query:
+                raise rm_common.UsageError("newrelic rejected the query")
+            return rows(query, T, T + H)
+        with self.assertRaises(rm_common.UsageError):
+            nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn)
+
     def test_denominator_unavailable_without_hard_is_unavailable(self):
         nr = fakes.FakeNr(self.rows({"s1": 1}))
         nr.fail_on = "WHERE flag"
