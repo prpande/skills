@@ -97,8 +97,8 @@ Quote it into the step record.
 | `ld_served.py` | as expected | not as expected | — | — | config error | CLI failed |
 | `nr_gate.py` | clean | trip | hard | thin | config error | newrelic failed |
 | `rollout_state.py` | ok | refused | — | — | usage | — |
-| `policy.py` | step allowed | needs the user | — | — | config error | — |
-| `watchdog.py check` | nothing new | alerted | — | — | — | — |
+| `policy.py` | step allowed | no automatic step (`tick.md` step 4 says what next) | — | — | config error | — |
+| `watchdog.py check` | nothing new | alerted | — | — | `--registry` not a folder | — |
 
 ## Common mistakes
 

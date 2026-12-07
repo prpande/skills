@@ -1,7 +1,7 @@
 """Notify-only watchdog: alert when no session is ticking a rollout. Never checks, never steps.
 
 Usage:
-  watchdog.py check [--registry <dir>] [--now <ms>]   exit 0 nothing new, 1 alerted
+  watchdog.py check [--registry <dir>] [--now <ms>]   exit 0 nothing new, 1 alerted, 64 bad --registry
   watchdog.py install | uninstall                      exit 0 done, 1 scheduler call failed
 Run by the OS scheduler every 15 minutes. Reads rollout folders; writes only its own
 state file in the registry folder.
@@ -133,6 +133,9 @@ def main(argv=None, *, run=subprocess.run, notify=None, now=rm_common.now_ms, en
     if args.cmd == "uninstall":
         return uninstall(run=run, task_name=task_name)
     registry = pathlib.Path(args.registry) if args.registry else rollout_state.registry_dir(env)
+    if args.registry and not registry.is_dir():
+        print(f"--registry must be the registry folder, not {registry}", file=sys.stderr)
+        return 64
     alerts = check(registry, args.now if args.now is not None else now(),
                    notify or (lambda title, body: notify_os(title, body, run=run)))
     print(json.dumps({"alerts": alerts}, indent=2))

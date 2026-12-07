@@ -176,6 +176,18 @@ class NotifyAndInstallTests(unittest.TestCase):
             self.assertEqual(json.loads((registry / "watchdog-state.json").read_text(encoding="utf-8")),
                              {str(folder): {"status": "stale"}})
 
+    def test_registry_that_is_not_a_directory_is_a_usage_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry_file = pathlib.Path(tmp) / "active.json"
+            rm_common.write_json_atomic(registry_file, {"rollouts": []})
+            for bad in (registry_file, pathlib.Path(tmp) / "missing"):
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    code = watchdog.main(["check", "--registry", str(bad), "--now", str(T)],
+                                         notify=lambda t, b: None)
+                self.assertEqual(code, 64, bad)
+                self.assertIn("registry", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,7 +51,7 @@ def decide(folder, *, now_ms, live_version):
         "approved_and_unchanged": (bool(plan) and plan.get("plan_sha") == rm_common.file_sha(paths["plan"])
                                    and plan.get("config_sha") == rm_common.file_sha(paths["config"]),
                                    "plan and config match the approved hashes" if plan else "not approved"),
-        "calibrated": (state.get("calibrated") is not None, state.get("calibrated")),
+        "calibrated": (state.get("calibrated") is not None, state.get("calibrated") or "not calibrated"),
         "version_matches": (live_version == state.get("flag_version"),
                             f"live {live_version}, last verified {state.get('flag_version')}"),
         "within_auto_ceiling": (nxt is not None and nxt <= ceiling, f"next {nxt}, ceiling {ceiling}"),
@@ -63,9 +63,10 @@ def decide(folder, *, now_ms, live_version):
                          and now_ms - flip >= _dwell_hours(config, current) * HOUR,
                          f"{(now_ms - flip) / HOUR:.1f} h of {_dwell_hours(config, current) if current is not None else '?'} h"
                          if flip is not None else "no step yet"),
-        "coverage_complete": (gaps == [], f"unchecked: {gaps}"),
+        "coverage_complete": (gaps == [], "no checks since the flip" if gaps is None else f"unchecked: {gaps or 'none'}"),
         "last_check_clean": (last is not None and (last.get("session_verdict") or last["verdict"]) == "clean",
-                             f"last full-interval check: {last and (last.get('session_verdict') or last['verdict'])}"),
+                             f"last full-interval check: {last.get('session_verdict') or last['verdict']}"
+                             if last else "no full-interval check since the flip"),
         "last_check_fresh": (last is not None and now_ms - last["end"] <= 2 * cadence,
                              f"ended {(now_ms - last['end']) / HOUR:.1f} h ago" if last else "no check"),
         "in_step_window": (in_step_window(config, now_ms),
@@ -89,7 +90,7 @@ def main(argv=None):
         print(str(error), file=sys.stderr)
         return 64
     failed = [c["name"] for c in decision["conditions"] if not c["ok"]]
-    rm_common.emit(decision, "automatic step allowed" if decision["allowed"] else f"needs the user: {failed}")
+    rm_common.emit(decision, "automatic step allowed" if decision["allowed"] else f"no automatic step; failing: {failed}")
     return 0 if decision["allowed"] else 1
 
 

@@ -92,6 +92,18 @@ class PolicyTests(unittest.TestCase):
                 self.assertFalse(decision["allowed"])
                 self.assertEqual(self.failing(decision), [name])
 
+    def test_details_read_as_sentences_before_any_check(self):
+        def fresh(state):
+            state.update(calibrated=None, checks=[], last_end=None)
+
+        decision = policy.decide(self.make(state_change=fresh), now_ms=NOW, live_version=7)
+        details = {c["name"]: c["detail"] for c in decision["conditions"]}
+        self.assertEqual(details["calibrated"], "not calibrated")
+        self.assertEqual(details["coverage_complete"], "no checks since the flip")
+        self.assertEqual(details["last_check_clean"], "no full-interval check since the flip")
+        for name, detail in details.items():
+            self.assertNotIn("None", str(detail), name)
+
     def test_session_verdict_counts_for_last_check(self):
         def downgrade(state):
             state["checks"][-1].update(verdict="trip", session_verdict="clean", reason="excluded outage")
