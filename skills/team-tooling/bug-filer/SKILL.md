@@ -61,8 +61,8 @@ it, or pass it on a command line.
 | `recent --org O --project P --area A [--days 90] [--limit 25]` | engineer-filed bugs in an area, newest first, as `{"bugs": [...], "left_out": n}` | 0, 3 no config, 5 |
 | `dupes --org O --project P --term T [--term T2 ...] [--tag T] [--area A] [--limit 25]` | open and recently closed matches, in-area then newest first, with `left_out` counts per group | 0, 2 no term or tag, 3, 5 |
 | `iteration --org O --project P --team T` | team's current sprint | 0, 1 unknown team, 5 |
-| `create --org O --project P --draft D` | file, read back, ledger | 0, 1 refused, 4 mismatch, 6 outcome unknown |
-| `update --org O --project P --id N --draft D` | correct the bug this draft created | 0, 1 refused, 4 |
+| `create --org O --project P --draft D` | file, read back, ledger | 0, 1 refused, 4 mismatch, 5 ADO rejected it, 6 outcome unknown |
+| `update --org O --project P --id N --draft D` | correct the bug this draft created | 0, 1 refused, 4, 5 |
 | `comment --org O --project P --id N --file F [--related PBI]` | comment on a match | 0, 1 lint errors, 4 posted but a follow-up failed, 5 |
 | `status` | movement on every tracked bug | 0, 5 some project or bug unread (the rest still reported) |
 

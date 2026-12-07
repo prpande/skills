@@ -232,7 +232,7 @@ The script pins the api-version per endpoint: `7.1` for work items, WIQL,
 and type states; `7.1-preview.4` for comments, which reject a bare `7.1`
 (checked live on 6 Dec 2026).
 
-The script is ADO-only. Every subcommand takes `--org` and `--project`;
+The script is ADO-only. Every subcommand except `lint` and `status` takes `--org` and `--project`;
 the skill passes the values it read from the discovery links. The draft
 JSON and each ledger entry carry them too, so `status` can call ADO without
 rediscovery.
@@ -344,7 +344,7 @@ and its index line names `bug-filer`.
 
 ## 9. Designer's calls (not discussed with praty)
 
-- Script CLI takes `--org` / `--project` on every call; ledger stores them.
+- Script CLI takes `--org` / `--project` on every ADO call except `status`, which reads them from the ledger.
 - Read-back uses the normalized comparison in 5.8.
 - PBI found from session context, confirmed or supplied at the gate.
 - `status` closes out on the Completed or Removed state category.
