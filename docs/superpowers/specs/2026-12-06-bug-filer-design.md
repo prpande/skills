@@ -318,7 +318,7 @@ skills/team-tooling/bug-filer/
     reprosteps-template.html    section skeleton
     content-rules.md            evidence bar, severity reasons, lint rules
   scripts/
-    ado_bug.py                  recent | dupes | get | lint | create | comment | status
+    ado_bug.py                  recent | dupes | get | iteration | lint | create | update | comment | status
 skill-tests/bug-filer/tests/
   test_ado_bug.py               offline: patch body, read-back diff, lint, ledger
 ```
