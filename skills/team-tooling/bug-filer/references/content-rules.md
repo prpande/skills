@@ -73,7 +73,7 @@ Errors (block the gate until fixed):
   missing, empty, or out of order;
 - in any URL, including a `github.com` permalink, user info, or a query
   parameter or fragment parameter whose name or value reads as a credential
-  (token, key, secret, sig, code, password, bearer). An Azure Repos link with
+  (token, key, secret, sig, code, password, pwd, authorization, bearer). An Azure Repos link with
   `version=GC<40-character SHA>` passes;
 - a URL that does not parse.
 

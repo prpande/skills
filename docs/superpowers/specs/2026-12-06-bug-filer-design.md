@@ -303,7 +303,7 @@ Content rules:
   Steps to reproduce, Actual, Expected, Impact) missing, empty, or out of
   order; in any URL, including a `github.com` permalink at a SHA, a
   query-string, fragment or userinfo value whose name or shape reads as a credential
-  (token, key, secret, sig, password, bearer).
+  (token, key, secret, sig, password, pwd, authorization, bearer).
 - Flags (shown at the gate for praty to judge): GUID-shaped and long
   token-shaped strings in prose. Correlation and trace ids can be legitimate
   evidence, so these do not block.

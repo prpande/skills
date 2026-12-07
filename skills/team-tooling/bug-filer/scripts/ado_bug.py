@@ -25,7 +25,7 @@ DASH = re.compile("[–—]")
 GITHUB_REF = re.compile(r"https://github\.com/[^/]+/[^/]+/(?:blob|tree)/([^/?#\"'\s]+)")
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 CREDENTIAL_NAME = re.compile(
-    r"(?i)(token|secret|password|passwd|bearer|signature|^sig$|^code$|(^|[_-])(api|access|subscription)?[_-]?key$)")
+    r"(?i)(token|secret|password|passwd|pwd|authorization|bearer|signature|^sig$|^code$|(^|[_-])(api|access|subscription)?[_-]?key$)")
 CREDENTIAL_VALUE = re.compile(r"^[A-Za-z0-9+/_=-]{40,}$")
 GUID = re.compile(r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b")
 LONG_TOKEN = re.compile(r"\b(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{32,}\b")
@@ -700,6 +700,11 @@ def diff_readback(draft: dict, item: dict) -> list[str]:
     missing_relations = set(_wanted_relations(draft)) - _current_relations(item)
     if missing_relations:
         diffs.append(f"relations missing: {sorted(missing_relations)}")
+    if "parent" in draft:
+        wanted_parent = int(draft["parent"]) if draft["parent"] else None
+        stray = sorted(i for rel, i in _current_relations(item) if rel == PARENT and i != wanted_parent)
+        if stray:
+            diffs.append(f"unexpected parent: {stray}")
     missing = _missing_markup(draft["repro_steps_html"], fields.get(FIELDS["repro_steps_html"]) or "")
     if missing:
         diffs.append("ReproSteps missing " + ", ".join(missing))

@@ -133,6 +133,12 @@ class LintTests(unittest.TestCase):
         result = ado_bug.lint(body(extra=f'<a href="https://fn.example/api/run?code={key}">log</a>'))
         self.assertTrue(any("code" in e for e in result.errors), result.errors)
 
+    def test_pwd_and_authorization_query_names_are_errors(self):
+        for url in ("https://x.example/?pwd=Hunter2", "https://x.example/?authorization=Bearer%20abc"):
+            with self.subTest(url=url):
+                errors = ado_bug.lint(prose(f'see <a href="{url}">this</a>')).errors
+                self.assertEqual(len(errors), 1, errors)
+
     def test_credential_value_under_harmless_name_is_error(self):
         key = "aB3+dE5fG7hJ9kL1mN3pQ5rS7tV9wX1yZ3bC5dF7gH9j=="
         errors = ado_bug.lint(prose(f'<a href="https://fn.example/api/run?q={key}">log</a>')).errors
@@ -385,6 +391,15 @@ class DraftTests(unittest.TestCase):
         item = readback(d, **{"System.AreaPath": d["area"].upper(), "System.Tags": "security; ledgerclient",
                               "Microsoft.VSTS.TCM.ReproSteps": stored})
         self.assertEqual(ado_bug.diff_readback(d, item), [])
+
+    def test_readback_names_a_parent_the_draft_did_not_ask_for(self):
+        stray = readback(draft(related=[], parent=77))
+        diffs = ado_bug.diff_readback(draft(related=[], parent=None), stray)
+        self.assertTrue(any("77" in d and "parent" in d for d in diffs), diffs)
+        self.assertTrue(any("77" in d for d in ado_bug.diff_readback(draft(related=[], parent=88), stray)))
+        absent = draft(related=[])
+        del absent["parent"]
+        self.assertEqual(ado_bug.diff_readback(absent, stray), [])
 
     def test_readback_differences_named(self):
         d = draft()
