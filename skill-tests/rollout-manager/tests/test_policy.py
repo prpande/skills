@@ -1,0 +1,146 @@
+import contextlib
+import datetime as dt
+import io
+import json
+import pathlib
+import tempfile
+import unittest
+
+import fakes
+import policy
+import rm_common
+import rollout_state
+
+H = 3_600_000
+TUESDAY = int(dt.datetime(2026, 12, 8, tzinfo=dt.timezone.utc).timestamp() * 1000)
+NOW = TUESDAY + 4 * H + 30 * 60_000
+FLIP = NOW - 73 * H
+
+
+class PolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.count = 0
+
+    def make(self, step=10, config_change=None, state_change=None):
+        self.count += 1
+        config = fakes.example_config()
+        config["ladder"]["dwell_hours"]["25"] = 100
+        if config_change:
+            config_change(config)
+        folder = fakes.make_folder(pathlib.Path(self.tmp.name) / f"r{self.count}", config=config)
+        state = fakes.empty_state()
+        state["plan"] = {"approved_at": FLIP - H, "quote": "go",
+                         "plan_sha": rm_common.file_sha(folder / "plan.md"),
+                         "config_sha": rm_common.file_sha(folder / "config.json")}
+        state["calibrated"] = {"at": FLIP - H, "quote": "ok", "check_end": FLIP - H}
+        state["flag_version"] = 7
+        state["flag_weights"] = {"new": round(step * 1000), "old": 100000 - round(step * 1000)}
+        state["steps"] = [{"from": 1, "to": step, "version": 7, "at": FLIP, "how": "auto", "quote": None}]
+        state["checks"] = [{"start": FLIP + i * 6 * H, "end": FLIP + (i + 1) * 6 * H, "verdict": "clean",
+                            "session_verdict": None, "reason": None, "report": f"c{i}.md"} for i in range(12)]
+        state["last_end"] = state["checks"][-1]["end"]
+        if state_change:
+            state_change(state)
+        rm_common.write_json_atomic(folder / "state.json", state)
+        return folder
+
+    def failing(self, decision):
+        return [c["name"] for c in decision["conditions"] if not c["ok"]]
+
+    def test_all_conditions_true_allows(self):
+        decision = policy.decide(self.make(), now_ms=NOW, live_version=7)
+        self.assertTrue(decision["allowed"], decision)
+        self.assertEqual(decision["next"], 25)
+        self.assertEqual([c["name"] for c in decision["conditions"]], policy.CONDITIONS)
+
+    def test_each_condition_failing_alone(self):
+        def edit_plan(folder):
+            (folder / "plan.md").write_text("# edited\n", encoding="utf-8")
+            return folder
+
+        def drop_middle(state):
+            del state["checks"][5]
+
+        def stale(state):
+            state["checks"].pop()
+            state["last_end"] = state["checks"][-1]["end"]
+
+        cases = {
+            "approved_and_unchanged": (lambda: edit_plan(self.make()), NOW, 7),
+            "calibrated": (lambda: self.make(state_change=lambda s: s.update(calibrated=None)), NOW, 7),
+            "version_matches": (lambda: self.make(), NOW, 8),
+            "within_auto_ceiling": (lambda: self.make(step=50), NOW, 7),
+            "not_after_trip": (lambda: self.make(state_change=lambda s: s["trips"].append(
+                {"id": "t1", "opened_at": FLIP + H, "kind": "trip", "summary": "s",
+                 "resolved_at": FLIP + 2 * H, "resolution": "fixed"})), NOW, 7),
+            "no_open_trip": (lambda: self.make(state_change=lambda s: s["trips"].append(
+                {"id": "t1", "opened_at": FLIP - H, "kind": "trip", "summary": "s",
+                 "resolved_at": None, "resolution": None})), NOW, 7),
+            "dwell_passed": (lambda: self.make(step=25), NOW, 7),
+            "coverage_complete": (lambda: self.make(state_change=drop_middle), NOW, 7),
+            "last_check_clean": (lambda: self.make(state_change=lambda s: s["checks"][-1].update(verdict="thin")),
+                                 NOW, 7),
+            "last_check_fresh": (lambda: self.make(state_change=stale), NOW, 7),
+            "in_step_window": (lambda: self.make(), NOW + 2 * H, 7),
+        }
+        self.assertEqual(sorted(cases), sorted(policy.CONDITIONS))
+        for name, (build, now, version) in cases.items():
+            with self.subTest(condition=name):
+                decision = policy.decide(build(), now_ms=now, live_version=version)
+                self.assertFalse(decision["allowed"])
+                self.assertEqual(self.failing(decision), [name])
+
+    def test_session_verdict_counts_for_last_check(self):
+        def downgrade(state):
+            state["checks"][-1].update(verdict="trip", session_verdict="clean", reason="excluded outage")
+
+        self.assertTrue(policy.decide(self.make(state_change=downgrade), now_ms=NOW, live_version=7)["allowed"])
+
+    def test_config_edit_blocks_until_reapproved(self):
+        folder = self.make()
+        config = rm_common.read_json(folder / "config.json")
+        config["gates"] = [{"name": "new extra"}]
+        rm_common.write_json_atomic(folder / "config.json", config)
+        self.assertEqual(self.failing(policy.decide(folder, now_ms=NOW, live_version=7)), ["approved_and_unchanged"])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rollout_state.main(["approve", "--folder", str(folder), "--quote", "re-approve"],
+                               now=lambda: NOW, env={"ROLLOUT_MANAGER_HOME": self.tmp.name})
+        self.assertTrue(policy.decide(folder, now_ms=NOW, live_version=7)["allowed"])
+
+    def test_next_step_off_ladder(self):
+        config = fakes.example_config()
+        state = fakes.empty_state()
+        state["steps"] = [{"to": 37}]
+        self.assertEqual(policy.next_step(config, state), 50)
+        state["steps"] = [{"to": 100}]
+        self.assertIsNone(policy.next_step(config, state))
+        state["steps"] = [{"to": 0}]
+        self.assertEqual(policy.next_step(config, state), 1)
+
+    def test_auto_ceiling_cannot_exceed_50(self):
+        folder = self.make(step=50, config_change=lambda c: c["ladder"].update(auto_ceiling=75))
+        decision = policy.decide(folder, now_ms=NOW, live_version=7)
+        self.assertEqual(self.failing(decision), ["within_auto_ceiling"])
+
+    def test_step_window_edges(self):
+        config = fakes.example_config()
+        self.assertTrue(policy.in_step_window(config, TUESDAY + 4 * H))
+        self.assertFalse(policy.in_step_window(config, TUESDAY + 6 * H))
+        self.assertFalse(policy.in_step_window(config, TUESDAY - 2 * 24 * H + 4 * H + 30 * 60_000))
+        self.assertFalse(policy.in_step_window(config, TUESDAY + 2 * 24 * H + 23 * H + 59 * 60_000))
+
+    def test_main_exit_codes(self):
+        folder = self.make()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(policy.main(["--folder", str(folder), "--now", str(NOW), "--live-version", "7"]), 0)
+            self.assertEqual(policy.main(["--folder", str(folder), "--now", str(NOW), "--live-version", "8"]), 1)
+            self.assertEqual(policy.main(["--folder", str(pathlib.Path(self.tmp.name) / "none"),
+                                          "--now", str(NOW), "--live-version", "8"]), 64)
+        self.assertTrue(json.loads(out.getvalue().split("\n}\n")[0] + "\n}")["allowed"])
+
+
+if __name__ == "__main__":
+    unittest.main()
