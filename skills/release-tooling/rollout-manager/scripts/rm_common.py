@@ -16,6 +16,9 @@ SCHEMA_VERSION = 1
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 REPLACE_RETRIES = 5
 REPLACE_SLEEP = 0.2
+HOUR = 3_600_000
+DAY = 24 * HOUR
+FULL = 100000
 
 
 class UsageError(Exception):
@@ -166,6 +169,14 @@ def cadence_hours(config, pct):
         if pct <= band["max_pct"]:
             return band["hours"]
     raise UsageError(f"no cadence band covers {pct}%")
+
+
+def cadence_ms(config, pct):
+    return int(cadence_hours(config, pct) * HOUR)
+
+
+def effective_verdict(check):
+    return check.get("session_verdict") or check["verdict"]
 
 
 def current_step(state):

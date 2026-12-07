@@ -16,8 +16,6 @@ import sys
 
 import rm_common
 
-HOUR = 3_600_000
-DAY = 24 * HOUR
 VERDICTS = ("clean", "trip", "hard", "thin")
 
 
@@ -29,10 +27,6 @@ def registry_dir(env=os.environ):
     if env.get("ROLLOUT_MANAGER_HOME"):
         return pathlib.Path(env["ROLLOUT_MANAGER_HOME"])
     return pathlib.Path.home() / ".claude" / "rollout-manager"
-
-
-def _cadence_ms(state, config):
-    return int(rm_common.cadence_hours(config, rm_common.current_step(state)) * HOUR)
 
 
 def flip_time(state):
@@ -54,12 +48,12 @@ def due_windows(state, config, now_ms):
     if start is None:
         return {"due": [], "expired": []}
     flips = sorted(s["at"] for s in state.get("steps", []))
-    retention_start = now_ms - config["newrelic"].get("retention_days", 8) * DAY
+    retention_start = now_ms - config["newrelic"].get("retention_days", 8) * rm_common.DAY
     due, expired = [], []
     while True:
         pct = step_at(state, start)
         boundary = next((f for f in flips if f > start), None)
-        end = start + int(rm_common.cadence_hours(config, pct) * HOUR)
+        end = start + rm_common.cadence_ms(config, pct)
         if boundary is not None:
             end = min(end, boundary)
         if end > now_ms:
@@ -183,10 +177,10 @@ def cmd_record_uncovered(paths, state, args, now, env):
 
 
 def cmd_adopt_baseline(paths, state, args, now, env):
-    if not 0 <= args.new <= 100000:
+    if not 0 <= args.new <= rm_common.FULL:
         raise rm_common.UsageError("--new is in thousandths, 0 to 100000")
     state["flag_version"] = args.version
-    state["flag_weights"] = {"new": args.new, "old": 100000 - args.new}
+    state["flag_weights"] = {"new": args.new, "old": rm_common.FULL - args.new}
     state["steps"].append({"from": None, "to": args.new / 1000, "version": args.version,
                            "at": args.at, "how": "adopted", "quote": args.quote})
     return {"flag_version": args.version, "flag_weights": state["flag_weights"]}
@@ -219,7 +213,7 @@ def cmd_lease(paths, state, args, now, env):
     if args.action == "claim":
         if lease and not mine:
             config = rm_common.load_doc(paths["config"], "config")
-            age, limit = args.now - lease["heartbeat_at"], 2 * _cadence_ms(state, config)
+            age, limit = args.now - lease["heartbeat_at"], 2 * rm_common.cadence_ms(config, rm_common.current_step(state))
             if age <= limit:
                 raise Refused(f"lease held by {lease['owner_name']} (heartbeat {age // 60000} min ago)")
             if not (args.go_quote or "").strip():

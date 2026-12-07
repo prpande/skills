@@ -10,7 +10,6 @@ import sys
 
 import rm_common
 
-FULL = 100000
 
 
 def get_flag(config, *, run=subprocess.run, ldcli="ldcli"):
@@ -75,10 +74,10 @@ def moving_serve(norm, moving_part):
 def moving_weights(norm, moving_part, new_value):
     serve = moving_serve(norm, moving_part)
     if "value" in serve:
-        new = FULL if serve["value"] == new_value else 0
+        new = rm_common.FULL if serve["value"] == new_value else 0
     else:
         new = serve["rollout"].get(_vkey(new_value), 0)
-    return {"new": new, "old": FULL - new}
+    return {"new": new, "old": rm_common.FULL - new}
 
 
 def pct_of(weights):

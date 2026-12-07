@@ -16,8 +16,6 @@ import ld_state
 import policy
 import rm_common
 
-FULL = ld_state.FULL
-
 
 class Refused(Exception):
     pass
@@ -41,7 +39,7 @@ def build_instruction(norm, flag_cfg, pct):
     serve = ld_state.moving_serve(norm, flag_cfg["moving_part"])
     new_id, old_id = _ids(norm, flag_cfg["new_path_variation"])
     new = round(pct * 1000)
-    instruction = {"rolloutWeights": {new_id: new, old_id: FULL - new},
+    instruction = {"rolloutWeights": {new_id: new, old_id: rm_common.FULL - new},
                    "rolloutContextKind": serve.get("context_kind") or flag_cfg["context_kind"]}
     bucket_by = serve.get("bucket_by") or flag_cfg.get("bucket_by")
     if bucket_by:
@@ -159,7 +157,7 @@ def step(folder, to_pct, *, expect_version, comment, how, quote=None, env_overri
         return 1, {"result": "refused", "reason": str(error)}
     except Uncertain as error:
         return 2, {"result": "unknown", "problems": [f"{error}; read the flag before doing anything else"]}
-    target = {"new": round(to_pct * 1000), "old": FULL - round(to_pct * 1000)}
+    target = {"new": round(to_pct * 1000), "old": rm_common.FULL - round(to_pct * 1000)}
     problems = []
     if after["version"] != expect_version + 1:
         problems.append(f"version is {after['version']}, expected {expect_version + 1}")

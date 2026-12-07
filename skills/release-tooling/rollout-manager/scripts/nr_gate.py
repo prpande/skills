@@ -12,7 +12,6 @@ import sys
 
 import rm_common
 
-HOUR = 3_600_000
 CAP = 5000
 SITE_CHUNK = 250
 DEFAULT_FACET_LIMIT = 10
@@ -124,7 +123,7 @@ def _short(n, min_n):
 def _other_side(gate, flag, since, until, query_fn):
     if gate["rule"] == "max_ratio_vs_baseline":
         src = gate["baseline"]
-        offset = int(src.get("offset_hours", 168) * HOUR)
+        offset = int(src.get("offset_hours", 168) * rm_common.HOUR)
         sites = None
         if "{sites}" in src["query"]:
             field = gate["source"].get("sites_field")

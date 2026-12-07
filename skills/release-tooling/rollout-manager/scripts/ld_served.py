@@ -13,7 +13,6 @@ import ld_state
 import nr_gate
 import rm_common
 
-DAY = 24 * 3_600_000
 SKIPPED_ATTRIBUTES = {"key", "kind"}
 
 
@@ -68,7 +67,7 @@ def sample_entries(config, *, run=subprocess.run, which=None, now_ms=None, size=
     cli = rm_common.find_cli("newrelic", **({"which": which} if which else {}))
     account = config["newrelic"]["accounts"][src["account"]]
     rows, _ = nr_gate.pull_raw(lambda q: nr_gate.nrql(account, q, run=run, cli=cli), src["nrql"],
-                               now_ms - DAY, now_ms)
+                               now_ms - rm_common.DAY, now_ms)
     entries, seen = [], set()
     for row in rows:
         if row.get(src["key_field"]) is None:

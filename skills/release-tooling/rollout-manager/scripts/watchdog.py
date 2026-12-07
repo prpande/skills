@@ -16,7 +16,6 @@ import sys
 import rm_common
 import rollout_state
 
-HOUR = 3_600_000
 DEFAULT_TASK = "rollout-manager-watchdog"
 STATE_FILE = "watchdog-state.json"
 
@@ -40,17 +39,17 @@ def _status(entry, now_ms):
         config = rm_common.load_doc(folder["config"], "config")
         if state.get("done"):
             return None, ""
-        limit = 2 * rm_common.cadence_hours(config, rm_common.current_step(state)) * HOUR
+        limit = 2 * rm_common.cadence_ms(config, rm_common.current_step(state))
         age = rollout_state.lease_age_ms(state, now_ms)
         last = state["checks"][-1] if state.get("checks") else None
-        verdict = (last.get("session_verdict") or last["verdict"]) if last else "none"
+        verdict = rm_common.effective_verdict(last) if last else "none"
     except (OSError, ValueError, KeyError, TypeError, rm_common.UsageError):
         return "stale", "state unreadable"
     if age is None:
         return "stale", f"no session holds the lease; last check: {verdict}"
     if age > limit:
-        return "stale", f"heartbeat {age / HOUR:.1f} h old (limit {limit / HOUR:g} h); last check: {verdict}"
-    return "ok", f"heartbeat {age / HOUR:.1f} h old; last check: {verdict}"
+        return "stale", f"heartbeat {age / rm_common.HOUR:.1f} h old (limit {limit / rm_common.HOUR:g} h); last check: {verdict}"
+    return "ok", f"heartbeat {age / rm_common.HOUR:.1f} h old; last check: {verdict}"
 
 
 def check(registry, now_ms, notify):
@@ -75,7 +74,7 @@ def check(registry, now_ms, notify):
         elif status == "ok" and before == "stale":
             notify(f"Rollout watched again: {entry['flag']}", detail)
         seen[entry["path"]] = {"status": status}
-    if seen != memory and (seen or memory):
+    if seen != memory:
         rm_common.write_json_atomic(registry / STATE_FILE, seen)
     return alerts
 

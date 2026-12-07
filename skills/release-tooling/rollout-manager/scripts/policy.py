@@ -9,7 +9,6 @@ import sys
 import rm_common
 import rollout_state
 
-HOUR = 3_600_000
 HARD_AUTO_CEILING = 50
 CONDITIONS = ["approved_and_unchanged", "calibrated", "version_matches", "within_auto_ceiling",
               "not_after_trip", "no_open_trip", "dwell_passed", "coverage_complete",
@@ -39,7 +38,7 @@ def decide(folder, *, now_ms, live_version):
     current = rm_common.current_step(state)
     flip = rollout_state.flip_time(state)
     nxt = next_step(config, state)
-    cadence = rm_common.cadence_hours(config, current) * HOUR
+    cadence = rm_common.cadence_ms(config, current)
     plan = state.get("plan") or {}
     ceiling = min(config["ladder"].get("auto_ceiling", HARD_AUTO_CEILING), HARD_AUTO_CEILING)
     since_flip = [c for c in state["checks"] if flip is not None and c["start"] >= flip]
@@ -64,15 +63,15 @@ def decide(folder, *, now_ms, live_version):
         "no_open_trip": (not rollout_state.open_trips(state),
                          [t["id"] for t in rollout_state.open_trips(state)]),
         "dwell_passed": (flip is not None and current is not None
-                         and now_ms - flip >= _dwell_hours(config, current) * HOUR,
-                         f"{(now_ms - flip) / HOUR:.1f} h of {_dwell_hours(config, current) if current is not None else '?'} h"
+                         and now_ms - flip >= _dwell_hours(config, current) * rm_common.HOUR,
+                         f"{(now_ms - flip) / rm_common.HOUR:.1f} h of {_dwell_hours(config, current) if current is not None else '?'} h"
                          if flip is not None else "no step yet"),
         "coverage_complete": (gaps == [], "no checks since the flip" if gaps is None else f"unchecked: {gaps or 'none'}"),
-        "last_check_clean": (last is not None and (last.get("session_verdict") or last["verdict"]) == "clean",
-                             f"last full-interval check: {last.get('session_verdict') or last['verdict']}"
+        "last_check_clean": (last is not None and rm_common.effective_verdict(last) == "clean",
+                             f"last full-interval check: {rm_common.effective_verdict(last)}"
                              if last else "no full-interval check since the flip"),
         "last_check_fresh": (last is not None and now_ms - last["end"] <= 2 * cadence,
-                             f"ended {(now_ms - last['end']) / HOUR:.1f} h ago" if last else "no check"),
+                             f"ended {(now_ms - last['end']) / rm_common.HOUR:.1f} h ago" if last else "no check"),
         "in_step_window": (in_step_window(config, now_ms),
                            f"{rm_common.weekday(now_ms)} {rm_common.iso_z(now_ms)[11:16]}Z vs "
                            f"{config['ladder']['step_days']} {config['ladder']['step_window_utc']}"),
