@@ -1,0 +1,265 @@
+"""Run a rollout's New Relic gates over one window and print a verdict.
+
+Usage: nr_gate.py --config <config.json> --since <ms> --until <ms> --step <pct>
+Exit 0 clean, 1 trip, 2 hard, 3 thin, 64 config or usage error, 66 newrelic unavailable.
+Never touches LaunchDarkly.
+"""
+import argparse
+import math
+import re
+import subprocess
+import sys
+
+import rm_common
+
+HOUR = 3_600_000
+CAP = 5000
+SITE_CHUNK = 250
+DEFAULT_FACET_LIMIT = 10
+EXIT = {"clean": 0, "trip": 1, "hard": 2, "thin": 3}
+RULES = ("max_count", "max_rate", "max_ratio_vs_baseline", "max_ratio_vs_control", "min_share", "max_share")
+
+
+def nrql(account_id, query, *, run=subprocess.run, cli="newrelic"):
+    try:
+        rows = rm_common.run_json([cli, "nrql", "query", "--accountId", str(account_id), "--query", query], run=run)
+    except rm_common.CliError as error:
+        raise rm_common.Unavailable(f"newrelic query failed: {error}") from None
+    if not isinstance(rows, list):
+        raise rm_common.Unavailable(f"newrelic returned {type(rows).__name__}, not a list of rows")
+    return rows
+
+
+def _quote(value):
+    return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def render(template, since, until, *, sites=None, exclusions=""):
+    if "SINCE {since}" not in template or "UNTIL {until}" not in template:
+        raise rm_common.UsageError(f"query must use SINCE {{since}} UNTIL {{until}}: {template}")
+    if re.search(r"\bFACET\b", template, re.I) and re.search(r"\bTIMESERIES\b", template, re.I):
+        raise rm_common.UsageError("FACET with TIMESERIES breaks the newrelic CLI; use dateOf/hourOf facets")
+    if "{sites}" in template and sites is None:
+        raise rm_common.UsageError("query uses {sites} but no site list was given")
+    text = template.replace("{since}", str(since)).replace("{until}", str(until))
+    text = text.replace("{exclusions}", exclusions)
+    if sites is not None:
+        text = text.replace("{sites}", ", ".join(_quote(s) for s in sites))
+    return text
+
+
+def pull_raw(query_fn, template, since, until, *, cap=CAP, min_span_ms=60_000, sites=None):
+    rows = query_fn(render(template, since, until, sites=sites))
+    if len(rows) < cap:
+        return rows, False
+    if until - since <= min_span_ms:
+        return rows, True
+    middle = (since + until) // 2
+    left, left_capped = pull_raw(query_fn, template, since, middle, cap=cap, min_span_ms=min_span_ms, sites=sites)
+    right, right_capped = pull_raw(query_fn, template, middle, until, cap=cap, min_span_ms=min_span_ms, sites=sites)
+    return left + right, left_capped or right_capped
+
+
+def facet_capped(rows, template):
+    match = re.search(r"\bLIMIT\s+(\d+|MAX)\b", template, re.I)
+    limit = DEFAULT_FACET_LIMIT if not match else CAP if match.group(1).upper() == "MAX" else int(match.group(1))
+    return len(rows) >= limit
+
+
+def stat(values, name):
+    if not values:
+        return None
+    if name == "count":
+        return len(values)
+    if name == "mean":
+        return sum(values) / len(values)
+    match = re.fullmatch(r"p(\d{1,2})", name)
+    if not match:
+        raise rm_common.UsageError(f"unknown stat {name!r}")
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(int(match.group(1)) / 100 * len(ordered)) - 1)]
+
+
+def run_source(src, since, until, *, query_fn, sites=None, exclusions=""):
+    kind = src.get("kind")
+    template = src["query"]
+    if kind == "raw":
+        if "{sites}" in template:
+            sites = list(sites or [])
+            rows, capped = [], False
+            for i in range(0, len(sites), SITE_CHUNK):
+                part, part_capped = pull_raw(query_fn, template.replace("{exclusions}", exclusions),
+                                             since, until, sites=sites[i:i + SITE_CHUNK])
+                rows += part
+                capped = capped or part_capped
+        else:
+            rows, capped = pull_raw(query_fn, template.replace("{exclusions}", exclusions), since, until)
+        values = [r[src["value_field"]] for r in rows if r.get(src["value_field"]) is not None]
+        return {"value": stat(values, src.get("stat", "count")), "n": len(values), "rows": rows, "capped": capped}
+    if "{sites}" in template:
+        raise rm_common.UsageError("{sites} is only allowed in raw sources")
+    rows = query_fn(render(template, since, until, exclusions=exclusions))
+    if kind == "aggregate":
+        row = rows[0] if rows else {}
+        return {"value": row.get("value"), "n": row.get("n"), "rows": rows, "capped": False}
+    if kind == "facet":
+        has_n = any("n" in r for r in rows)
+        return {"value": sum(r.get("value") or 0 for r in rows),
+                "n": sum(r.get("n") or 0 for r in rows) if has_n else None,
+                "rows": rows, "capped": facet_capped(rows, template) and not src.get("ranking")}
+    raise rm_common.UsageError(f"unknown source kind {kind!r}")
+
+
+def _result(gate, result, value=None, threshold=None, n=None, detail="", **extra):
+    return {"name": gate["name"], "role": gate.get("role"), "rule": gate.get("rule"), "value": value,
+            "threshold": threshold, "n": n, "result": result, "detail": detail, **extra}
+
+
+def _short(n, min_n):
+    return min_n > 0 and (n is None or n < min_n)
+
+
+def _other_side(gate, flag, since, until, query_fn):
+    if gate["rule"] == "max_ratio_vs_baseline":
+        src = gate["baseline"]
+        offset = int(src.get("offset_hours", 168) * HOUR)
+        sites = None
+        if "{sites}" in src["query"]:
+            field = gate["source"].get("sites_field")
+            if not field:
+                raise rm_common.UsageError(f"gate {gate['name']}: baseline uses {{sites}} but source has no sites_field")
+            sites = sorted({str(r[field]) for r in flag["rows"] if r.get(field) is not None})
+        return run_source(src, since - offset, until - offset, query_fn=query_fn, sites=sites)
+    return run_source(gate["control"], since, until, query_fn=query_fn)
+
+
+def errors_check(gate, since, until, *, config, query_fn):
+    hard_cfg = config["hard"]
+    exclusions = config.get("exclusions", [])
+    clause = "".join(f" AND NOT ({e['where']})" for e in exclusions)
+    src = gate["source"]
+    counted = run_source(src, since, until, query_fn=query_fn, exclusions=clause)
+    total = run_source(gate["n_source"], since, until, query_fn=query_fn)["value"] or 0
+    count = counted["value"] or 0
+    sites = sorted(str(r.get("facet")) for r in counted["rows"] if (r.get("value") or 0) > 0)
+    rate_pct = count / total * 100 if total else 0.0
+    hard = len(sites) >= hard_cfg["min_sites"] or rate_pct > hard_cfg["max_rate_pct"]
+    excluded = [{"reason": e["reason"],
+                 "count": run_source(src, since, until, query_fn=query_fn,
+                                     exclusions=f" AND ({e['where']})")["value"] or 0}
+                for e in exclusions]
+    threshold = gate.get("threshold", 0)
+    if hard:
+        outcome = "fail"
+    elif counted["capped"] or _short(total, gate.get("min_n", 0)):
+        outcome = "thin"
+    else:
+        outcome = "fail" if count > threshold else "pass"
+    return _result(gate, outcome, count, threshold, total,
+                   f"{count} countable errors at {len(sites)} sites, {rate_pct:.3f}% of {total} flag-path rows",
+                   hard=hard, sites=sites, excluded=excluded)
+
+
+def wrong_host_check(gate, since, until, *, config, query_fn):
+    share = config["hard"]["wrong_host_share"]
+    min_n = gate.get("min_n", 0)
+    rows = run_source(gate["source"], since, until, query_fn=query_fn)["rows"]
+    over = [r for r in rows if r.get("n") and (r.get("value") or 0) / r["n"] > share]
+    hard_hosts = [r.get("facet") for r in over if r["n"] >= min_n]
+    if hard_hosts:
+        return _result(gate, "fail", threshold=share, detail=f"hosts failing: {hard_hosts}", hard=True)
+    if over:
+        return _result(gate, "thin", threshold=share, detail="failing hosts below min_n", hard=False)
+    return _result(gate, "pass", threshold=share, hard=False)
+
+
+def evaluate(gate, since, until, *, step_pct, config, query_fn):
+    role = gate.get("role")
+    if role == "errors":
+        return errors_check(gate, since, until, config=config, query_fn=query_fn)
+    if role == "wrong_host":
+        return wrong_host_check(gate, since, until, config=config, query_fn=query_fn)
+    rule = gate.get("rule")
+    if rule not in RULES:
+        raise rm_common.UsageError(f"gate {gate.get('name')}: unknown rule {rule!r}")
+    min_n = gate.get("min_n", 0)
+    flag = run_source(gate["source"], since, until, query_fn=query_fn)
+    if flag["capped"]:
+        return _result(gate, "thin", n=flag["n"], detail="flag-path query hit its cap")
+    if _short(flag["n"], min_n) or flag["value"] is None:
+        return _result(gate, "thin", n=flag["n"], detail=f"below min_n {min_n}")
+    threshold = gate.get("threshold")
+    if rule == "max_count":
+        value, ok = flag["value"], flag["value"] <= threshold
+    elif rule == "max_rate":
+        value = flag["value"] / flag["n"] * gate.get("per", 1000)
+        ok = value <= threshold
+    elif rule in ("min_share", "max_share"):
+        value = flag["value"] / flag["n"]
+        if threshold is None:
+            expected = step_pct / 100 * config["flag"].get("version_ceiling", 1.0)
+            threshold = gate["threshold_factor"] * expected
+        ok = value >= threshold if rule == "min_share" else value <= threshold
+    else:
+        other = _other_side(gate, flag, since, until, query_fn)
+        if other["capped"]:
+            return _result(gate, "thin", n=flag["n"], detail="comparison query hit its cap")
+        if _short(other["n"], min_n) or not other["value"]:
+            return _result(gate, "thin", n=flag["n"], detail=f"comparison side below min_n {min_n} or zero",
+                           other_n=other["n"])
+        value = flag["value"] / other["value"]
+        ok = value <= threshold
+        return _result(gate, "pass" if ok else "fail", round(value, 6), threshold, flag["n"],
+                       f"{flag['value']} vs {other['value']}", other_n=other["n"])
+    return _result(gate, "pass" if ok else "fail", round(value, 6), threshold, flag["n"])
+
+
+def verdict(results):
+    if any(r.get("hard") for r in results):
+        return "hard"
+    if any(r["result"] == "fail" for r in results):
+        return "trip"
+    if not results or any(r["result"] == "thin" for r in results):
+        return "thin"
+    return "clean"
+
+
+def main(argv=None, *, run=subprocess.run, which=None):
+    parser = argparse.ArgumentParser(description="Run a rollout's New Relic gates over one window.")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--since", type=int, required=True)
+    parser.add_argument("--until", type=int, required=True)
+    parser.add_argument("--step", type=float, required=True)
+    args = parser.parse_args(argv)
+    queries = []
+    try:
+        config = rm_common.load_doc(args.config, "config")
+        if args.until <= args.since:
+            raise rm_common.UsageError("--until must be after --since")
+        cli = rm_common.find_cli("newrelic", **({"which": which} if which else {}))
+        accounts = config["newrelic"]["accounts"]
+
+        def query_for(account):
+            if account not in accounts:
+                raise rm_common.UsageError(f"unknown newrelic account {account!r}")
+
+            def query_fn(query):
+                queries.append(query)
+                return nrql(accounts[account], query, run=run, cli=cli)
+            return query_fn
+
+        results = [evaluate(g, args.since, args.until, step_pct=args.step, config=config,
+                            query_fn=query_for(g.get("account", "main"))) for g in config["gates"]]
+    except (rm_common.UsageError, rm_common.Unavailable) as error:
+        print(f"no verdict: {error}", file=sys.stderr)
+        return rm_common.exit_for(error)
+    outcome = verdict(results)
+    excluded = [e for r in results for e in r.get("excluded", [])]
+    rm_common.emit({"verdict": outcome, "since": args.since, "until": args.until, "results": results,
+                    "excluded": excluded, "queries": queries},
+                   f"{outcome}: {sum(r['result'] == 'pass' for r in results)}/{len(results)} gates passed")
+    return EXIT[outcome]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

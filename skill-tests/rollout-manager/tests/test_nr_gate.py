@@ -1,0 +1,271 @@
+import contextlib
+import io
+import json
+import pathlib
+import tempfile
+import unittest
+
+import fakes
+import nr_gate
+import rm_common
+
+H = 3_600_000
+T = 1_800_000_000_000
+RAW = "SELECT duration, site FROM T WHERE flag = 'on' SINCE {since} UNTIL {until} LIMIT MAX"
+AGG = "SELECT count(*) AS value, uniqueCount(x) AS n FROM T WHERE q SINCE {since} UNTIL {until}"
+
+
+def config(**overrides):
+    return fakes.example_config(**overrides)
+
+
+def query_fn_from(nr):
+    def query_fn(query):
+        return nr_gate.nrql("0", query, run=nr, cli="newrelic")
+    return query_fn
+
+
+def evaluate(gate, rows, step=10, cfg=None):
+    nr = fakes.FakeNr(rows)
+    result = nr_gate.evaluate(gate, T, T + H, step_pct=step, config=cfg or config(),
+                              query_fn=query_fn_from(nr))
+    return result, nr
+
+
+class RenderTests(unittest.TestCase):
+    def test_render_requires_epoch_bounds_and_rejects_facet_timeseries(self):
+        self.assertIn(f"SINCE {T} UNTIL {T + H}", nr_gate.render(RAW, T, T + H))
+        with self.assertRaises(rm_common.UsageError):
+            nr_gate.render("SELECT count(*) FROM T SINCE 1 hour ago", T, T + H)
+        with self.assertRaises(rm_common.UsageError):
+            nr_gate.render("SELECT count(*) FROM T FACET a TIMESERIES SINCE {since} UNTIL {until}", T, T + H)
+        with self.assertRaises(rm_common.UsageError):
+            nr_gate.render("SELECT x FROM T WHERE s IN ({sites}) SINCE {since} UNTIL {until}", T, T + H)
+
+    def test_render_fills_sites_and_exclusions(self):
+        text = nr_gate.render("SELECT x FROM T WHERE s IN ({sites}) {exclusions} SINCE {since} UNTIL {until}",
+                              T, T + H, sites=["1", "o'k"], exclusions="AND NOT (a = 1)")
+        self.assertIn("IN ('1', 'o\\'k') AND NOT (a = 1)", text)
+
+
+class PullTests(unittest.TestCase):
+    def test_pull_raw_splits_at_cap(self):
+        def rows(query, since, until):
+            return [{"duration": 1}] * (5000 if until - since == H else 3000)
+
+        nr = fakes.FakeNr(rows)
+        got, capped = nr_gate.pull_raw(lambda q: nr_gate.nrql("0", q, run=nr, cli="nr"), RAW, T, T + H)
+        self.assertEqual(len(got), 6000)
+        self.assertFalse(capped)
+        self.assertEqual(len(nr.calls), 3)
+
+    def test_pull_raw_capped_at_min_span(self):
+        nr = fakes.FakeNr(lambda q, s, u: [{"duration": 1}] * 5000)
+        got, capped = nr_gate.pull_raw(lambda q: nr_gate.nrql("0", q, run=nr, cli="nr"), RAW, T, T + H)
+        self.assertTrue(capped)
+        gate = {"name": "p", "role": "extra", "rule": "max_count", "threshold": 10 ** 9, "account": "main",
+                "source": {"kind": "raw", "query": RAW, "value_field": "duration", "stat": "count"}}
+        result, _ = evaluate(gate, lambda q, s, u: [{"duration": 1}] * 5000)
+        self.assertEqual(result["result"], "thin")
+
+    def test_facet_at_limit_is_thin_unless_ranking(self):
+        query = "SELECT count(*) AS value FROM T FACET site LIMIT 3 SINCE {since} UNTIL {until}"
+        self.assertTrue(nr_gate.facet_capped([{}] * 3, query))
+        self.assertFalse(nr_gate.facet_capped([{}] * 2, query))
+        self.assertTrue(nr_gate.facet_capped([{}] * 10, "SELECT count(*) FROM T FACET a SINCE {since} UNTIL {until}"))
+        self.assertTrue(nr_gate.facet_capped([{}] * 5000, "SELECT x FROM T FACET a LIMIT MAX SINCE {since} UNTIL {until}"))
+        rows = lambda q, s, u: [{"facet": f"s{i}", "value": 1, "n": 100} for i in range(3)]  # noqa: E731
+        gate = {"name": "f", "role": "extra", "rule": "max_count", "threshold": 100, "account": "main",
+                "source": {"kind": "facet", "query": query}}
+        self.assertEqual(evaluate(gate, rows)[0]["result"], "thin")
+        gate["source"]["ranking"] = True
+        self.assertEqual(evaluate(gate, rows)[0]["result"], "pass")
+
+
+class RuleTests(unittest.TestCase):
+    def agg_gate(self, rule, threshold, min_n=10, **extra):
+        return {"name": rule, "role": "extra", "rule": rule, "threshold": threshold, "min_n": min_n,
+                "account": "main", "source": {"kind": "aggregate", "query": AGG}, **extra}
+
+    def agg(self, value, n):
+        return lambda q, s, u: [{"value": value, "n": n}]
+
+    def test_rules_at_below_above_threshold(self):
+        cases = {"max_count": (5, [(5, "pass"), (6, "fail")]),
+                 "max_rate": (5, [(5, "pass"), (6, "fail")]),
+                 "max_share": (0.5, [(500, "pass"), (600, "fail")]),
+                 "min_share": (0.5, [(500, "pass"), (400, "fail")])}
+        for rule, (threshold, points) in cases.items():
+            for value, expected in points:
+                with self.subTest(rule=rule, value=value):
+                    result, _ = evaluate(self.agg_gate(rule, threshold), self.agg(value, 1000))
+                    self.assertEqual(result["result"], expected, result)
+            with self.subTest(rule=rule, thin=True):
+                result, _ = evaluate(self.agg_gate(rule, threshold), self.agg(1, 9))
+                self.assertEqual(result["result"], "thin")
+
+    def test_ratio_rules(self):
+        for rule, key in (("max_ratio_vs_control", "control"), ("max_ratio_vs_baseline", "baseline")):
+            other = {"kind": "aggregate", "query": AGG.replace("WHERE q", "WHERE c"), "offset_hours": 168}
+
+            def rows(q, s, u, flag_value=150):
+                return [{"value": flag_value if "WHERE q" in q else 100, "n": 100}]
+
+            gate = self.agg_gate(rule, 1.5, min_n=50, **{key: other})
+            with self.subTest(rule=rule):
+                self.assertEqual(evaluate(gate, rows)[0]["result"], "pass")
+                self.assertEqual(evaluate(gate, lambda q, s, u: rows(q, s, u, 151))[0]["result"], "fail")
+                self.assertEqual(evaluate(gate, lambda q, s, u: [{"value": 1, "n": 49}])[0]["result"], "thin")
+
+    def test_max_rate_per(self):
+        gate = self.agg_gate("max_rate", 5, per=1000)
+        result, _ = evaluate(gate, self.agg(6, 1000))
+        self.assertEqual(result["value"], 6.0)
+        gate = self.agg_gate("max_rate", 5, per=100)
+        self.assertEqual(evaluate(gate, self.agg(6, 1000))[0]["value"], 0.6)
+
+    def test_share_threshold_factor_uses_step_and_ceiling(self):
+        cfg = config()
+        cfg["flag"]["version_ceiling"] = 0.8
+        gate = {"name": "vol", "role": "volume", "rule": "min_share", "threshold_factor": 0.8, "min_n": 10,
+                "account": "main", "source": {"kind": "aggregate", "query": AGG}}
+        self.assertEqual(evaluate(gate, self.agg(150, 1000), step=25, cfg=cfg)[0]["result"], "fail")
+        self.assertEqual(evaluate(gate, self.agg(170, 1000), step=25, cfg=cfg)[0]["result"], "pass")
+
+    def test_baseline_offset_and_site_chunks(self):
+        sites = [str(i) for i in range(600)]
+
+        def rows(q, s, u):
+            if "IN (" in q:
+                return [{"duration": 100}] * 60
+            return [{"duration": 120, "site": site} for site in sites]
+
+        gate = {"name": "p95", "role": "latency", "rule": "max_ratio_vs_baseline", "threshold": 1.5,
+                "min_n": 50, "account": "main",
+                "source": {"kind": "raw", "query": RAW, "value_field": "duration", "stat": "p95",
+                           "sites_field": "site"},
+                "baseline": {"kind": "raw", "query": "SELECT duration FROM T WHERE site IN ({sites}) "
+                                                     "SINCE {since} UNTIL {until} LIMIT MAX",
+                             "value_field": "duration", "stat": "p95", "offset_hours": 168}}
+        result, nr = evaluate(gate, rows)
+        baseline_queries = [q for q in nr.queries if "IN (" in q]
+        self.assertEqual(len(baseline_queries), 3)
+        self.assertTrue(all(f"SINCE {T - 168 * H} UNTIL {T + H - 168 * H}" in q for q in baseline_queries))
+        self.assertEqual(result["result"], "pass")
+        self.assertAlmostEqual(result["value"], 1.2)
+
+    def test_stat(self):
+        values = list(range(1, 101))
+        self.assertEqual(nr_gate.stat(values, "p95"), 95)
+        self.assertEqual(nr_gate.stat(values, "p50"), 50)
+        self.assertEqual(nr_gate.stat(values, "count"), 100)
+        self.assertEqual(nr_gate.stat([1, 3], "mean"), 2)
+        self.assertIsNone(nr_gate.stat([], "p95"))
+
+
+class HardTests(unittest.TestCase):
+    FACET = "SELECT count(*) AS value FROM T WHERE status = 500 {exclusions} FACET site LIMIT MAX SINCE {since} UNTIL {until}"
+    TOTAL = "SELECT count(*) AS value FROM T WHERE flag SINCE {since} UNTIL {until}"
+
+    def gate(self):
+        return {"name": "500s", "role": "errors", "rule": "max_count", "threshold": 0, "min_n": 0,
+                "account": "main", "source": {"kind": "facet", "query": self.FACET},
+                "n_source": {"kind": "aggregate", "query": self.TOTAL}}
+
+    def rows(self, per_site, total=100000, excluded=0):
+        def rows(q, s, u):
+            if "status = 500" not in q:
+                return [{"value": total}]
+            if "AND (" in q:
+                return [{"facet": "x", "value": excluded}]
+            return [{"facet": site, "value": v} for site, v in per_site.items()]
+        return rows
+
+    def test_errors_one_site_trip_two_sites_hard(self):
+        result, _ = evaluate(self.gate(), self.rows({"s1": 1}))
+        self.assertEqual(result["result"], "fail")
+        self.assertFalse(result["hard"])
+        result, _ = evaluate(self.gate(), self.rows({"s1": 1, "s2": 1}))
+        self.assertTrue(result["hard"])
+        result, _ = evaluate(self.gate(), self.rows({"s1": 200}))
+        self.assertTrue(result["hard"])
+        result, _ = evaluate(self.gate(), self.rows({}))
+        self.assertEqual(result["result"], "pass")
+
+    def test_exclusions_listed_with_counts(self):
+        cfg = config(exclusions=[{"where": "error.message LIKE '%down%'", "reason": "downstream outage",
+                                  "evidence": "same error on routes without the flag"}])
+        result, nr = evaluate(self.gate(), self.rows({"s1": 1}, excluded=7), cfg=cfg)
+        main_query = next(q for q in nr.queries if "status = 500" in q and "AND NOT" in q)
+        self.assertIn("AND NOT (error.message LIKE '%down%')", main_query)
+        self.assertEqual(result["excluded"], [{"reason": "downstream outage", "count": 7}])
+
+    def test_wrong_host_hard(self):
+        gate = {"name": "host", "role": "wrong_host", "min_n": 20, "account": "main",
+                "source": {"kind": "facet",
+                           "query": "SELECT filter(count(*), WHERE bad) AS value, count(*) AS n FROM T "
+                                    "FACET host LIMIT 50 SINCE {since} UNTIL {until}"}}
+        result, _ = evaluate(gate, lambda q, s, u: [{"facet": "h1", "value": 12, "n": 20}])
+        self.assertTrue(result["hard"])
+        result, _ = evaluate(gate, lambda q, s, u: [{"facet": "h1", "value": 6, "n": 10}])
+        self.assertFalse(result["hard"])
+        self.assertEqual(result["result"], "thin")
+        result, _ = evaluate(gate, lambda q, s, u: [{"facet": "h1", "value": 1, "n": 100}])
+        self.assertEqual(result["result"], "pass")
+
+
+class VerdictAndMainTests(unittest.TestCase):
+    def test_verdict_precedence(self):
+        self.assertEqual(nr_gate.verdict([{"result": "pass"}, {"result": "thin"}]), "thin")
+        self.assertEqual(nr_gate.verdict([{"result": "fail"}, {"result": "thin"}]), "trip")
+        self.assertEqual(nr_gate.verdict([{"result": "fail"}, {"result": "pass", "hard": True}]), "hard")
+        self.assertEqual(nr_gate.verdict([{"result": "pass"}]), "clean")
+        self.assertEqual(nr_gate.verdict([]), "thin")
+
+    def run_main(self, cfg, nr):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "config.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = nr_gate.main(["--config", str(path), "--since", str(T), "--until", str(T + H),
+                                     "--step", "10"], run=fakes.routed(nr=nr), which=lambda n: "newrelic")
+        return code, out.getvalue()
+
+    def two_gates(self):
+        first = {"name": "a", "role": "extra", "rule": "max_count", "threshold": 5, "account": "main",
+                 "source": {"kind": "aggregate", "query": AGG}}
+        second = dict(first, name="b", source={"kind": "aggregate", "query": AGG.replace("WHERE q", "WHERE second")})
+        return config(gates=[first, second])
+
+    def test_cli_error_mid_run_exits_66_not_clean(self):
+        nr = fakes.FakeNr(lambda q, s, u: [{"value": 1, "n": 10}])
+        nr.fail_on = "WHERE second"
+        code, out = self.run_main(self.two_gates(), nr)
+        self.assertEqual(code, 66)
+        self.assertNotIn('"clean"', out)
+
+    def test_main_clean_and_never_calls_ldcli(self):
+        nr = fakes.FakeNr(lambda q, s, u: [{"value": 1, "n": 10}])
+        code, out = self.run_main(self.two_gates(), nr)
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["verdict"], "clean")
+        self.assertEqual(len(payload["queries"]), 2)
+        self.assertTrue(all(c[0] == "newrelic" for c in nr.calls))
+
+    def test_unknown_account_is_usage_error(self):
+        cfg = self.two_gates()
+        cfg["gates"][0]["account"] = "missing"
+        code, _ = self.run_main(cfg, fakes.FakeNr(lambda q, s, u: []))
+        self.assertEqual(code, 64)
+
+    def test_non_list_output_is_unavailable(self):
+        def bad(argv, **kwargs):
+            return fakes.done('{"error": "x"}')
+        with self.assertRaises(rm_common.Unavailable):
+            nr_gate.nrql("0", "q", run=bad, cli="newrelic")
+
+
+if __name__ == "__main__":
+    unittest.main()
