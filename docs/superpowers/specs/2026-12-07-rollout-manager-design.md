@@ -62,8 +62,9 @@ Anti-goals (it works but has failed):
   imposed at 1%). The gates are what the plan lists; extras need approval.
 - A "clean" verdict on thin, capped or partly uncovered data.
 - An automatic step after an outside change to the flag. If the live
-  version is not the one the skill last wrote or verified, it re-adopts
-  and asks.
+  version is not the one the skill last wrote or verified, the skill
+  keeps checking health, opens a trip and makes no step until `adopt`
+  re-reads the flag and the user accepts the new state.
 
 ## 2. Decisions taken with the user
 
@@ -177,9 +178,13 @@ version they don't know.
 
 - `plan`: `approved_at`, `approved_by_quote` (the user's words), `plan_sha`
   and `config_sha` at approval.
-- `calibrated`: `false` until the user accepts the first post-approval
-  check; then the time and the quote.
+- `calibrated`: `false` until the user accepts a check whose window
+  starts after approval; then the time and the quote. Accepting
+  calibration re-binds `plan_sha` and `config_sha` in the same write,
+  since calibration usually adjusts thresholds.
 - `flag_version`: the last version the skill wrote or verified.
+- `flag_weights`: the moving part's weights at that version; `ld_step.py`
+  refuses when the live weights differ.
 - `steps[]`: `from`, `to`, `version`, `at`, `how` (`auto` | `go` with quote
   | `adopted`).
 - `checks[]`: `window_start`, `window_end` (epoch ms), `verdict`,
@@ -214,10 +219,13 @@ version they don't know.
 6. Step 0 in production, if the flag is new: internal contexts only,
    moving part at 0%. Guard the trap where an off flag whose moving part
    serves the new path goes to 100% when turned on: set the weights to 0
-   before turning it on. Verify in test first.
+   before turning it on. `ld_step.py init` does this in order (weights to
+   0, add the internal targets, turn on), each write guarded and
+   asserted, and runs only on the user's go. Verify in test first.
 7. Write `plan.md`, `config.json`, initial `state.json`. Present the plan
-   with the case against it. Record the approval quote and hashes when the
-   user approves. Arm the session schedule (section 8).
+   with the case against it. When the user approves,
+   `rollout_state.py approve` records the quote and both hashes. Arm the
+   session schedule (section 8).
 
 ### 5.2 `adopt <flag> [notes]`
 
@@ -229,8 +237,9 @@ version they don't know.
 3. Check what is served (`ld_served.py`) and, where traffic allows, that
    the observed split matches (the cohort check in section 6.4).
 4. Then the same as `plan` steps 2–7, with the current step as the
-   calibration step. No automatic step until the plan is approved and
-   calibration is accepted.
+   calibration step. Live weights that are not on the ladder become the
+   current rung; the next step is the next rung above them. No automatic
+   step until the plan is approved and calibration is accepted.
 
 ### 5.3 `tick`
 
@@ -238,7 +247,9 @@ The scheduled pass. For each rollout this session holds the lease on:
 
 1. Refresh the lease heartbeat.
 2. Read the live flag. If its version differs from `state.flag_version`,
-   stop for this rollout: report the outside change, open a trip, ask.
+   report the outside change, open a trip and ask the user to run
+   `adopt`. The health check below still runs, and `off` under the grant
+   still works against the live version; only steps are blocked.
 3. If a check is due (cadence) run it from `last_end` to now, splitting
    windows longer than the cadence into cadence-sized windows so a missed
    night is checked interval by interval. Record any window that cannot be
@@ -301,7 +312,9 @@ steps with floors:
 - the calibration step spans at least one full weekday peak;
 - 75% spans at least one full weekday, because 100% removes the control;
 - no step is shorter than two check intervals at its cadence;
-- steps land only inside `step_window_utc` on `step_days`.
+- steps land only inside `step_window_utc` on `step_days`. When the
+  cadence would not fire inside the window, `tick` arms a one-off fire at
+  the window's start so a due step is not missed.
 
 If the duration cannot meet the floors, the plan says by how much and
 offers the shortest duration that can. The dwell is a minimum: a step
@@ -322,9 +335,9 @@ it decided in the check report.
    error matches a downstream exclusion in the config. An exclusion is
    added only after showing the same error on routes that never read the
    flag in the same hours; every excluded 500 is listed with its reason.
-   Backstop: report when 503s or network errors are more than half of the
-   flag path's calls to one host in an interval (a wrong host fails
-   everything).
+   Wrong-host backstop: 503s or network errors above half of the flag
+   path's calls to one host in an interval give a `hard` verdict (a wrong
+   host fails everything).
 2. **Latency against a like-for-like baseline.** Flag-path p95 in the
    window against the same sites' control-path p95 at the same weekday and
    hour a week earlier, n ≥ 50 each side (thresholds from the plan;
@@ -371,8 +384,12 @@ plan threshold (3% by default; cached flag values cause a little).
 | — | config or usage error | 64 |
 | — | newrelic CLI or account unavailable | 66 |
 
-The session may downgrade a `hard` or `trip` only by recording an
-exclusion with evidence; it never upgrades `thin` to `clean`.
+The session may downgrade a `hard` or `trip` only by adding an
+exclusion with evidence. Exclusions live in `config.json`, so adding one
+changes the config hash and blocks automatic steps until the user
+re-approves. `rollout_state.py record-check` stores the script verdict
+and, when the session's differs, the session verdict with its reason. The
+session never upgrades `thin` to `clean`.
 
 ### 6.6 NRQL rules the scripts enforce
 
@@ -401,8 +418,9 @@ prints each condition and its value:
    after a trip.
 5. No open trip.
 6. The dwell for the current step has passed since the step's flip time.
-7. Every window since the flip time is checked (no uncovered window), and
-   the last check covering at least one full cadence interval is `clean`.
+7. Every window since the flip time is checked (no uncovered window),
+   the last check covering at least one full cadence interval is `clean`,
+   and that check ended within the last two cadence intervals.
 8. Now is inside `step_window_utc` on a `step_days` day.
 
 Anything else asks the user. A gate or threshold change after approval
@@ -426,11 +444,14 @@ re-approves.
   can be taken over with the user's go.
 - A dead session stops checks and steps. That is the accepted risk; the
   reports and `status` make the gap visible.
+- If the harness has no cron tool, the skill says so and the user runs
+  `tick` by hand; nothing else changes.
 
 ## 9. Flag-off grant
 
 Default in every plan, strikable per flag at approval: the skill runs
-`off` without waiting only on a `hard` verdict. Latency, extras,
+`off` without waiting only on a `hard` verdict. The grant acts only while
+a session is ticking the rollout; `plan.md` says so in its own line. Latency, extras,
 cohort and one-site trips are report-only. Re-enabling needs the user's
 go. For `app` flags the plan states that a flag-off reaches devices only
 on a flag update or app restart. It also states that the grant protects
@@ -478,28 +499,32 @@ on stdout and a short human line on stderr.
 | Script | Contract |
 |---|---|
 | `ld_state.py --config <c>` | prints normalised state: on, version, moving part weights, every rule (id, description, clauses, serve), targets, prerequisites. Read-only. |
-| `ld_step.py --config <c> --state <s> --to <pct> --expect-version <v> --comment <text>` | snapshots the flag, refuses if the live version or the moving part's weights differ from expected, sends one semantic patch (`updateFallthroughVariationOrRollout` or `updateRuleVariationOrRollout`, keeping context kind and bucket-by), re-reads, asserts version +1 and only the moving part changed, updates `state.json`. Exit 0 done, 1 refused, 2 written but the assert failed (report at once). |
-| `ld_served.py --config <c> [--sample <n>]` | evaluates internal, excluded and sampled ordinary contexts; prints each context's served value and reason; compares the sampled share with the step within a binomial tolerance. Exit 0 as expected, 1 not. |
+| `ld_step.py --config <c> --state <s> --to <pct> --expect-version <v> --comment <text>` | snapshots the flag, refuses if the live version or the moving part's weights differ from expected, sends one semantic patch (`updateFallthroughVariationOrRollout` or `updateRuleVariationOrRollout`, keeping context kind and bucket-by), re-reads, asserts version +1 and only the moving part changed, updates `state.json`. The guard is read-compare-write, so a change landing between read and write shows up in the post-write assert. Exit 0 done, 1 refused, 2 written but the assert failed (report at once). `ld_step.py init` runs the step-0 sequence of section 5.1. |
+| `ld_served.py --config <c> [--sample <n>]` | evaluates internal, excluded and sampled ordinary contexts, each built with the `bucket_by` attribute and every attribute the flag's rule clauses read; prints each context's served value and reason; compares the sampled share with the step within a binomial tolerance. Exit 0 as expected, 1 not. |
 | `nr_gate.py --config <c> --since <ms> --until <ms>` | runs the gates with section 6.6 rules; prints per-rule results and the verdict; exit per 6.5. Never touches LaunchDarkly. |
-| `rollout_state.py <sub>` | `windows` (due windows from `last_end`), `record-check`, `coverage`, `lease claim\|refresh\|release`, `open-trip`, `resolve-trip`. Atomic writes (temp file + rename, retry on Windows sharing errors). |
+| `rollout_state.py <sub>` | `init`, `approve` (quote and hashes), `calibrate` (quote, re-binds hashes), `windows` (due windows from `last_end`), `record-check`, `coverage`, `lease claim\|refresh\|release`, `open-trip`, `resolve-trip`. Atomic writes (temp file + rename, retry on Windows sharing errors). |
 | `policy.py --config <c> --state <s> --now <ms> --live-version <v>` | section 7; exit 0 allowed, 1 not allowed (prints why). |
 
-Before writing CLI discovery and account resolution, check
-`skills/pr-tooling/pr-autopilot/scripts/nrql.py`, which already does both;
-share the code rather than copying it.
+`skills/pr-tooling/pr-autopilot/scripts/nrql.py` already does newrelic
+CLI discovery and account resolution. Use it as the pattern; `rm_common.py`
+implements its own, since skills install separately and cannot import
+across skill folders.
 
 ## 13. Testing
 
 - Unit tests for every script with fake `ldcli` and `newrelic` runners
   (injected callables, as the pr-autopilot and pr-watch tests do).
 - Must cover: the version guard and the only-the-moving-part assert (a
-  fake that changes another rule makes `ld_step.py` exit 2); fallthrough
+  fake that changes another rule makes `ld_step.py` exit 2, and so does a
+  fake whose version moves between read and write); the `init` sequence
+  order; fallthrough
   and rule steps; weight arithmetic in thousandths; the 0%-before-on
   trap; cap splitting and the capped-FACET `thin` verdict; each rule type
   at, below and above threshold and below `min_n`; exclusions; the hard
   thresholds; window splitting and uncovered windows; lease claim on a
   fresh vs stale heartbeat; every `policy.py` condition failing alone;
-  config-hash change blocking automatic steps.
+  config-hash change blocking automatic steps; calibration re-binding the
+  hashes.
 - Fixtures contain no real account ids, keys or site ids.
 - `python scripts/validate.py` passes.
 
