@@ -45,7 +45,11 @@ def decide(folder, *, now_ms, live_version):
     since_flip = [c for c in state["checks"] if flip is not None and c["start"] >= flip]
     full = [c for c in since_flip if c["end"] - c["start"] >= cadence]
     last = max(full, key=lambda c: c["end"]) if full else None
-    gaps = rollout_state.gaps(state, flip, state["last_end"]) if flip is not None and state.get("last_end") else None
+    watched_from = flip
+    if flip is not None and state["steps"][-1]["how"] == "adopted" and plan.get("approved_at"):
+        watched_from = max(flip, plan["approved_at"])
+    gaps = (rollout_state.gaps(state, watched_from, state["last_end"])
+            if watched_from is not None and state.get("last_end") else None)
 
     checks = {
         "approved_and_unchanged": (bool(plan) and plan.get("plan_sha") == rm_common.file_sha(paths["plan"])

@@ -4,8 +4,8 @@ Usage:
   ld_step.py step --folder <dir> --to <pct> --expect-version <v> --comment <text>
                   --how auto|go|off [--quote <text>] [--environment <env>]
   ld_step.py init --folder <dir> --quote <text> [--environment <env>]
-Exit 0 done, 1 refused (nothing written), 2 written but the assert failed,
-64 config or usage error, 66 ldcli unavailable.
+Exit 0 done, 1 refused (nothing written), 2 the flag may have changed and something is wrong
+(assert failed, state not saved, or unknown), 64 config or usage error, 66 ldcli unavailable.
 """
 import argparse
 import json
@@ -13,6 +13,7 @@ import subprocess
 import sys
 
 import ld_state
+import policy
 import rm_common
 
 FULL = ld_state.FULL
@@ -20,6 +21,10 @@ FULL = ld_state.FULL
 
 class Refused(Exception):
     pass
+
+
+class Uncertain(Exception):
+    """The update call failed and the flag could not be re-read: it may have changed."""
 
 
 def _ids(norm, new_value):
@@ -81,24 +86,59 @@ class _Session:
             rm_common.run_json([self.ldcli, "flags", "update", "--project", self.flag_cfg["project"],
                                 "--flag", self.flag_cfg["key"], "--semantic-patch",
                                 "--data", json.dumps(body), "-o", "json"], run=self.run)
-        except rm_common.CliError as error:
-            _, after = self.read()
+        except (rm_common.CliError, rm_common.Unavailable) as error:
+            try:
+                _, after = self.read()
+            except rm_common.Unavailable as reread:
+                raise Uncertain(f"ldcli update failed ({error}) and the re-read failed ({reread})") from None
             if after["version"] == before["version"]:
                 raise Refused(f"ldcli update failed and the flag is unchanged: {error}") from None
         return self.read()[1]
 
     def save(self, version, weights, step):
+        """Record the verified write; return a problem line when the state file could not be saved."""
         if self.override:
-            return
-        self.state["flag_version"] = version
-        self.state["flag_weights"] = weights
-        if step:
-            self.state["steps"].append(step)
-        rm_common.write_json_atomic(self.paths["state"], self.state)
+            return None
+        try:
+            with rm_common.state_lock(self.paths["state"]):
+                state = rm_common.load_doc(self.paths["state"], "state")
+                state["flag_version"] = version
+                state["flag_weights"] = weights
+                if step:
+                    state["steps"].append(step)
+                rm_common.write_json_atomic(self.paths["state"], state)
+        except (OSError, rm_common.Locked, rm_common.UsageError) as error:
+            return f"the flag change is live but state.json was not saved: {error}"
+        return None
+
+
+def _authorise(s, folder, before, to_pct, how, quote, decide, clock):
+    """Raise Refused unless this step has the authority and the flag is as last verified."""
+    if how == "go" and not (quote or "").strip():
+        raise Refused("a go step needs the user's words in --quote")
+    known = s.state.get("flag_version")
+    if not s.override and how != "off" and known is not None and before["version"] != known:
+        raise Refused(f"the flag changed outside the skill (v{known} -> v{before['version']}); adopt it first")
+    try:
+        serve = ld_state.moving_serve(before, s.flag_cfg["moving_part"])
+    except rm_common.UsageError as error:
+        raise Refused(str(error)) from None
+    if "value" in serve and how == "auto":
+        raise Refused("the moving part serves a fixed variation; only a go step can turn it into a rollout")
+    live, expected = s.weights(before), s.state.get("flag_weights")
+    if not s.override and how != "off" and expected and live != expected:
+        raise Refused(f"live weights {live} differ from the last verified {expected}")
+    if how == "auto" and not s.override:
+        decision = decide(folder, now_ms=clock(), live_version=before["version"])
+        if not decision["allowed"]:
+            failing = [c["name"] for c in decision["conditions"] if not c["ok"]]
+            raise Refused(f"policy does not allow an automatic step; failing: {failing}")
+        if decision["next"] != to_pct:
+            raise Refused(f"an automatic step goes only to the policy's next rung, {decision['next']}")
 
 
 def step(folder, to_pct, *, expect_version, comment, how, quote=None, env_override=None,
-         run=subprocess.run, ldcli="ldcli", clock=rm_common.now_ms):
+         run=subprocess.run, ldcli="ldcli", clock=rm_common.now_ms, decide=None):
     if how not in ("auto", "go", "off"):
         raise rm_common.UsageError(f"--how must be auto, go or off, not {how!r}")
     if how == "off" and to_pct != 0:
@@ -111,20 +151,14 @@ def step(folder, to_pct, *, expect_version, comment, how, quote=None, env_overri
     try:
         if before["version"] != expect_version:
             raise Refused(f"live version {before['version']} is not the expected {expect_version}")
-        try:
-            serve = ld_state.moving_serve(before, moving)
-        except rm_common.UsageError as error:
-            raise Refused(str(error)) from None
-        if "value" in serve:
-            raise Refused("the moving part serves a fixed variation, not a rollout; run adopt")
+        _authorise(s, folder, before, to_pct, how, quote, decide or policy.decide, clock)
         live = s.weights(before)
-        expected = s.state.get("flag_weights")
-        if not s.override and how != "off" and expected and live != expected:
-            raise Refused(f"live weights {live} differ from the last verified {expected}")
         instructions = build_instruction(before, s.flag_cfg, to_pct)
         after = s.write(before_flag, before, instructions, comment)
     except Refused as error:
         return 1, {"result": "refused", "reason": str(error)}
+    except Uncertain as error:
+        return 2, {"result": "unknown", "problems": [f"{error}; read the flag before doing anything else"]}
     target = {"new": round(to_pct * 1000), "old": FULL - round(to_pct * 1000)}
     problems = []
     if after["version"] != expect_version + 1:
@@ -136,9 +170,11 @@ def step(folder, to_pct, *, expect_version, comment, how, quote=None, env_overri
               "to": to_pct, "version": after["version"]}
     if problems:
         return 2, {**result, "result": "assert failed", "problems": problems}
-    s.save(after["version"], target, {"from": ld_state.pct_of(live), "to": to_pct,
-                                      "version": after["version"], "at": clock(), "how": how,
-                                      "quote": quote})
+    not_saved = s.save(after["version"], target, {"from": ld_state.pct_of(live), "to": to_pct,
+                                                  "version": after["version"], "at": clock(), "how": how,
+                                                  "quote": quote})
+    if not_saved:
+        return 2, {**result, "result": "verified, not saved", "problems": [not_saved]}
     return 0, {**result, "result": "verified"}
 
 
@@ -173,12 +209,18 @@ def init(folder, *, quote, env_override=None, run=subprocess.run, ldcli="ldcli",
     label_rule = bool(s.flag_cfg.get("rule_label"))
     done = []
     flag, norm = s.read()
+    if norm["on"] and s.weights(norm)["new"] > 0:
+        return 1, {"result": "refused", "done": done,
+                   "reason": f"the flag is on and serves the new path to {ld_state.pct_of(s.weights(norm)):g}%; "
+                             "this rollout is in flight, adopt it"}
     while (op := _next_init_op(s, norm)) is not None:
         label, instructions, allowed, took_effect = op
         try:
             after = s.write(flag, norm, instructions, f"rollout-manager step 0: {label}")
         except Refused as error:
             return 1, {"result": "refused", "reason": str(error), "done": done}
+        except Uncertain as error:
+            return 2, {"result": "unknown", "problems": [str(error)], "done": done}
         problems = [line for line in ld_state.diff_outside(norm, after, s.flag_cfg["moving_part"],
                                                            label_rule=label_rule)
                     if not line.startswith(allowed)]
@@ -192,8 +234,11 @@ def init(folder, *, quote, env_override=None, run=subprocess.run, ldcli="ldcli",
         flag, norm = s.read()
     step_entry = None if s.state["steps"] else {"from": None, "to": 0, "version": norm["version"],
                                                 "at": clock(), "how": "init", "quote": quote}
-    s.save(norm["version"], s.weights(norm), step_entry)
-    return 0, {"result": "verified", "environment": s.env, "version": norm["version"], "done": done}
+    not_saved = s.save(norm["version"], s.weights(norm), step_entry)
+    result = {"result": "verified", "environment": s.env, "version": norm["version"], "done": done}
+    if not_saved:
+        return 2, {**result, "result": "verified, not saved", "problems": [not_saved]}
+    return 0, result
 
 
 def main(argv=None, *, run=subprocess.run, which=None, clock=rm_common.now_ms):

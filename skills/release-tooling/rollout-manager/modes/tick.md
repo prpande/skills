@@ -29,7 +29,8 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
 1. Run `rollout_state.py windows --folder <f> --now <ms>`. It lists the due
    windows and writes off any that are past New Relic retention.
 2. For each due window, oldest first:
-   1. Run `nr_gate.py --config <f>/config.json --since <s> --until <e> --step <current>`.
+   1. Each window is `[start, end, step]`. Run
+      `nr_gate.py --config <f>/config.json --since <start> --until <end> --step <step>`.
    2. Exit 64: stop this rollout and report the config error.
    3. Exit 66: the window stays due. Report it and try again next tick.
       After two failed ticks, run `record-uncovered --why "newrelic unavailable"`.
@@ -43,20 +44,23 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
    5. Write `checks/<window-end ISO>.md` per `references/reporting.md`.
    6. Run `rollout_state.py record-check --start <s> --end <e> --verdict <script verdict> --report <path>`.
       Add `--session-verdict <v> --reason "<why>"` only when your verdict
-      differs.
-   7. `trip`: push a notification and report "RULE TRIPPED".
-   8. `hard`: push a notification. If `flag_off_grant` is true, run
-      `modes/off.md` now, then stop this rollout's tick.
+      differs. A script `trip` or `hard` opens a trip either way, so the
+      next step waits for the user's go.
+   7. Script `trip`: push a notification and report "RULE TRIPPED".
+   8. Script `hard`: push a notification. If `flag_off_grant` is true, run
+      `modes/off.md` now, whatever your own verdict, then stop this
+      rollout's tick.
 3. Once a step has had at least one full window, also run the latency gates
    from the flip time to the last window end. Report them beside the
    per-interval values. This run is not recorded as a check.
-4. The first window after a step starts at the previous check's end and
-   spans the flip. Its report says so.
+4. A window never spans a step. `windows` closes the open one at the flip and
+   judges it at the old step, then starts the new cadence at the flip.
 
 ## 4. Steps
 
 1. Run `policy.py --folder <f> --now <ms> --live-version <v>`.
-2. **Exit 0:** run `modes/step.md` with `how auto`.
+2. **Exit 0:** run `modes/step.md` with `how auto` and `--to` the policy's
+   `next`. `ld_step.py` re-runs the policy and refuses any other target.
 3. **Exit 1:**
    - **Only `within_auto_ceiling` fails** (or it fails together with
      `not_after_trip` for a resolved trip): ask the user for the go, once,

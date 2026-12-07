@@ -38,6 +38,14 @@ rollout_state.py adopt-baseline --folder <folder> --version <live version> --new
 When the live percentage is off the ladder (37%, say), it becomes the
 current rung. The next step is the first ladder step above it.
 
+When the moving part serves a fixed variation instead of a rollout, record
+it as 0% (old path) or 100% (new path). The first step from it must be a
+`go` step, because only `go` or `off` turns a fixed variation into a
+rollout.
+
+Coverage for the adopted rung counts from the plan's approval. Time before
+it is history, not a gap.
+
 ## 5. Plan from here
 
 Follow `modes/plan.md` sections 2–8, skipping step 0 and the 1% step:

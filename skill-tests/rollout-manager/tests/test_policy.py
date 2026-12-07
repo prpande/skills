@@ -104,6 +104,16 @@ class PolicyTests(unittest.TestCase):
         for name, detail in details.items():
             self.assertNotIn("None", str(detail), name)
 
+    def test_adopted_rung_coverage_counts_from_approval(self):
+        def adopted_long_ago(state):
+            state["steps"] = [{"from": None, "to": 10, "version": 7, "at": FLIP - 20 * 24 * H,
+                               "how": "adopted", "quote": "take over"}]
+            state["uncovered"] = [{"start": FLIP - 20 * 24 * H, "end": FLIP, "why": "past retention"}]
+            state["plan"]["approved_at"] = FLIP
+
+        decision = policy.decide(self.make(state_change=adopted_long_ago), now_ms=NOW, live_version=7)
+        self.assertNotIn("coverage_complete", self.failing(decision))
+
     def test_session_verdict_counts_for_last_check(self):
         def downgrade(state):
             state["checks"][-1].update(verdict="trip", session_verdict="clean", reason="excluded outage")

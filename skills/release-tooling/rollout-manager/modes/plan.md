@@ -100,6 +100,8 @@ If the user strikes the grant, set `"flag_off_grant": false` before running
    `ld_step.py init --folder <folder> --quote "<approval quote>" --environment test`.
    Exit 0 is required.
 2. **Production:** `ld_step.py init --folder <folder> --quote "<approval quote>"`.
+   If someone has ramped the flag since section 1, `init` refuses: the flag
+   is on and already serves the new path. Switch to `modes/adopt.md`.
 3. **Served values:** `ld_served.py --config <folder>/config.json`. Internal
    contexts must get the new path.
 4. **The 1% step:** `modes/step.md`, with `how go` and the approval quote.

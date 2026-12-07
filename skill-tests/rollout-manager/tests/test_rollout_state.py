@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import pathlib
 import tempfile
 import unittest
@@ -96,10 +97,10 @@ class WindowTests(Base):
     def test_windows_split_and_catch_up(self):
         self.at_step(10, T - DAY, last_end=T)
         _, out = self.run_cmd("windows", "--now", str(T + 5 * H))
-        self.assertEqual(out["due"], [[T, T + 2 * H], [T + 2 * H, T + 4 * H]])
+        self.assertEqual(out["due"], [[T, T + 2 * H, 10], [T + 2 * H, T + 4 * H, 10]])
         _, out = self.run_cmd("windows", "--now", str(T + 4 * H))
         self.assertEqual(len(out["due"]), 2)
-        for start, end in out["due"]:
+        for start, end, _ in out["due"]:
             self.run_cmd("record-check", "--start", str(start), "--end", str(end), "--verdict", "clean",
                          "--report", "r.md")
         _, out = self.run_cmd("windows", "--now", str(T + 5 * H))
@@ -108,7 +109,16 @@ class WindowTests(Base):
     def test_windows_start_from_flip_when_never_checked(self):
         self.at_step(1, T)
         _, out = self.run_cmd("windows", "--now", str(T + 2 * H + 1))
-        self.assertEqual(out["due"], [[T, T + H], [T + H, T + 2 * H]])
+        self.assertEqual(out["due"], [[T, T + H, 1], [T + H, T + 2 * H, 1]])
+
+    def test_window_closes_at_flip_and_names_its_step(self):
+        flip = T + 90 * 60_000
+        self.put_state(steps=[{"from": None, "to": 1, "version": 5, "at": T - DAY, "how": "go", "quote": "q"},
+                              {"from": 1, "to": 10, "version": 6, "at": flip, "how": "go", "quote": "q"}],
+                       last_end=T)
+        _, out = self.run_cmd("windows", "--now", str(T + 6 * H))
+        self.assertEqual(out["due"], [[T, T + H, 1], [T + H, flip, 1],
+                                      [flip, flip + 2 * H, 10], [flip + 2 * H, flip + 4 * H, 10]])
 
     def test_windows_past_retention_recorded_uncovered(self):
         self.at_step(50, T - 20 * DAY, last_end=T - 9 * DAY)
@@ -116,7 +126,7 @@ class WindowTests(Base):
         _, out = self.run_cmd("windows", "--now", str(now))
         retention_start = now - 8 * DAY
         self.assertTrue(out["due"])
-        self.assertTrue(all(start >= retention_start for start, _ in out["due"]))
+        self.assertTrue(all(start >= retention_start for start, *_ in out["due"]))
         uncovered = self.state()["uncovered"]
         self.assertTrue(uncovered)
         self.assertEqual(uncovered[0]["start"], T - 9 * DAY)
@@ -158,7 +168,9 @@ class RecordCheckTests(Base):
         self.assertEqual(code, 0)
         check = self.state()["checks"][0]
         self.assertEqual(check["session_verdict"], "clean")
-        self.assertEqual(rollout_state.open_trips(self.state()), [])
+        trips = rollout_state.open_trips(self.state())
+        self.assertEqual([t["kind"] for t in trips], ["trip"])
+        self.assertIn("session verdict clean", trips[0]["summary"])
 
     def test_trip_lifecycle(self):
         self.run_cmd("open-trip", "--kind", "outside-change", "--summary", "v9 written by someone else")
@@ -183,6 +195,31 @@ class RecordCheckTests(Base):
         self.assertEqual(state["flag_weights"], {"new": 37000, "old": 63000})
         self.assertEqual(state["steps"][-1], {"from": None, "to": 37.0, "version": 12, "at": T - DAY,
                                               "how": "adopted", "quote": "take over"})
+
+
+class LockTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.run_cmd("init")
+        self.lock = self.folder / "state.json.lock"
+
+    def test_held_lock_refuses_and_leaves_state(self):
+        self.lock.write_text("other", encoding="utf-8")
+        before = (self.folder / "state.json").read_bytes()
+        with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0.05):
+            code, _ = self.run_cmd("open-trip", "--kind", "x", "--summary", "y")
+        self.assertEqual(code, 1)
+        self.assertIn("locked", self.err)
+        self.assertEqual((self.folder / "state.json").read_bytes(), before)
+        self.assertTrue(self.lock.exists())
+
+    def test_stale_lock_is_broken(self):
+        self.lock.write_text("crashed", encoding="utf-8")
+        old = self.lock.stat().st_mtime - rm_common.LOCK_STALE_S - 5
+        os.utime(self.lock, (old, old))
+        code, _ = self.run_cmd("open-trip", "--kind", "x", "--summary", "y")
+        self.assertEqual(code, 0)
+        self.assertFalse(self.lock.exists())
 
 
 class LeaseTests(Base):

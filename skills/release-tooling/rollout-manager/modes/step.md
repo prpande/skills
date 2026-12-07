@@ -15,22 +15,37 @@ line.
 
 ## Do it
 
+Only the session holding this rollout's lease steps it. A `tick` has just
+refreshed the lease. Outside a tick, run `lease refresh` first, and stop if
+it exits 1.
+
 1. Run `ld_state.py --config <f>/config.json` and take the live version.
 2. Run:
    ```
    python "<skill>/scripts/ld_step.py" step --folder <f> --to <pct> --expect-version <live version>
      --comment "<from>% -> <to>% (<auto: policy clean | go: \"<quote>\"> <date>)" --how auto|go [--quote "<quote>"]
    ```
+   `ld_step.py` enforces the authority itself:
+   - `auto` re-runs `policy.py` and goes only to its `next`;
+   - `go` needs `--quote`;
+   - both refuse when the live version differs from the last verified one.
+   A moving part that serves a fixed variation becomes a rollout only
+   through `go` or `off`.
 3. Act on the exit code:
    - **0:** verified. The version moved by exactly one, only the moving part
      changed, and its weights are the target.
    - **1:** refused, and nothing was written. Report the reason. A version
      or weight mismatch means someone else changed the flag: open an
      `outside-change` trip and ask for `adopt`.
-   - **2:** written, but the check after the write failed. Report the
-     problems at once, push a notification, and open a trip with
-     `--kind assert-failed`. Make no further change until the user decides.
-     The snapshot in `ld-snapshots/` shows the flag as it was before.
+   - **2:** the flag may have changed and something is wrong. The result
+     says which:
+     - `assert failed`: the check after the write failed;
+     - `verified, not saved`: the flag moved but `state.json` did not;
+     - `unknown`: the update failed and the re-read failed too.
+     For any of these, report the problems at once, push a notification
+     and open a trip with `--kind assert-failed`. Make no further change
+     until the user decides. The snapshot in `ld-snapshots/` shows the flag
+     as it was before.
 4. Run `ld_served.py --config <f>/config.json`.
    - Exit 1: report which contexts got what.
    - Open a trip with `--kind served-mismatch` and push a notification.

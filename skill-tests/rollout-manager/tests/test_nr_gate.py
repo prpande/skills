@@ -49,6 +49,12 @@ class RenderTests(unittest.TestCase):
 
 
 class PullTests(unittest.TestCase):
+    def test_raw_query_without_limit_max_is_usage_error(self):
+        for template in ("SELECT duration FROM T SINCE {since} UNTIL {until}",
+                         "SELECT duration FROM T SINCE {since} UNTIL {until} LIMIT 2000"):
+            with self.assertRaises(rm_common.UsageError):
+                nr_gate.pull_raw(lambda q: [], template, T, T + H)
+
     def test_pull_raw_splits_at_cap(self):
         def rows(query, since, until):
             return [{"duration": 1}] * (5000 if until - since == H else 3000)

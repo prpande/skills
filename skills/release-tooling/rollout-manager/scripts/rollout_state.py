@@ -39,16 +39,33 @@ def flip_time(state):
     return state["steps"][-1]["at"] if state.get("steps") else None
 
 
+def step_at(state, t):
+    """The percentage in force at time t, or None before the first step."""
+    pct = None
+    for s in state.get("steps", []):
+        if s["at"] <= t:
+            pct = s["to"]
+    return pct
+
+
 def due_windows(state, config, now_ms):
+    """Complete windows since the last check, each [start, end, step]; a window never spans a flip."""
     start = state.get("last_end") or flip_time(state)
     if start is None:
         return {"due": [], "expired": []}
-    length = _cadence_ms(state, config)
+    flips = sorted(s["at"] for s in state.get("steps", []))
     retention_start = now_ms - config["newrelic"].get("retention_days", 8) * DAY
     due, expired = [], []
-    while start + length <= now_ms:
-        (expired if start < retention_start else due).append([start, start + length])
-        start += length
+    while True:
+        pct = step_at(state, start)
+        boundary = next((f for f in flips if f > start), None)
+        end = start + int(rm_common.cadence_hours(config, pct) * HOUR)
+        if boundary is not None:
+            end = min(end, boundary)
+        if end > now_ms:
+            break
+        (expired if start < retention_start else due).append([start, end, pct])
+        start = end
     return {"due": due, "expired": expired}
 
 
@@ -90,10 +107,6 @@ def _registry_update(env, change):
 def _need(text, what):
     if not (text or "").strip():
         raise Refused(f"{what} must not be empty")
-
-
-def _effective(check):
-    return check.get("session_verdict") or check["verdict"]
 
 
 def cmd_init(paths, args, now, env):
@@ -153,10 +166,11 @@ def cmd_record_check(paths, state, args, now, env):
              "session_verdict": args.session_verdict, "reason": args.reason, "report": args.report}
     state["checks"].append(check)
     state["last_end"] = max(state.get("last_end") or 0, args.end)
-    effective = _effective(check)
-    if effective in ("trip", "hard"):
-        _open_trip(state, now, effective,
-                   f"check {rm_common.iso_z(args.start)} to {rm_common.iso_z(args.end)}: {effective}")
+    if args.verdict in ("trip", "hard"):
+        summary = f"check {rm_common.iso_z(args.start)} to {rm_common.iso_z(args.end)}: {args.verdict}"
+        if args.session_verdict:
+            summary += f" (session verdict {args.session_verdict}: {args.reason})"
+        _open_trip(state, now, args.verdict, summary)
     return {"recorded": check, "open_trips": open_trips(state)}
 
 
@@ -271,13 +285,14 @@ def main(argv=None, *, now=rm_common.now_ms, env=os.environ):
     args = _parser().parse_args(argv)
     paths = rm_common.folder_paths(args.folder)
     try:
-        if args.cmd == "init":
-            state, result = cmd_init(paths, args, now(), env)
-        else:
-            state = rm_common.load_doc(paths["state"], "state")
-            result = COMMANDS[args.cmd](paths, state, args, now(), env)
-        rm_common.write_json_atomic(paths["state"], state)
-    except Refused as error:
+        with rm_common.state_lock(paths["state"]):
+            if args.cmd == "init":
+                state, result = cmd_init(paths, args, now(), env)
+            else:
+                state = rm_common.load_doc(paths["state"], "state")
+                result = COMMANDS[args.cmd](paths, state, args, now(), env)
+            rm_common.write_json_atomic(paths["state"], state)
+    except (Refused, rm_common.Locked) as error:
         print(f"refused: {error}", file=sys.stderr)
         return 1
     except rm_common.UsageError as error:

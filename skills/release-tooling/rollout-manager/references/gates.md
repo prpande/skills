@@ -106,15 +106,19 @@ approves. Record every created id, then read each one back.
 | `hard` | hard thresholds above; flag-off under the grant | 2 |
 | `thin` | too little data, a cap hit, or no gates; not clean, not a trip | 3 |
 
-The session can override a script verdict only by recording a
-`--session-verdict` with a `--reason`. A downgrade of a trip or hard verdict
-also needs an exclusion in the config. The session never records `clean`
-over `thin`, and `rollout_state.py` refuses it.
+The session can disagree with a script verdict only by recording a
+`--session-verdict` with a `--reason`. A script `trip` or `hard` opens a trip
+whatever the session verdict says, so the next step still needs the user's
+go. To stop a cause tripping again, add an exclusion to the config, which
+needs re-approval. The session never records `clean` over `thin`, and
+`rollout_state.py` refuses it.
 
 ## NRQL rules `nr_gate.py` enforces
 
 - Explicit `SINCE`/`UNTIL` in epoch ms. Use `WITH TIMEZONE 'UTC'` when
   faceting by date or hour.
+- A `raw` query must end in `LIMIT MAX`; without it New Relic returns 100
+  rows and says nothing, so `nr_gate.py` exits 64.
 - A raw pull that returns exactly 5,000 rows is split in half recursively.
   At a one-minute window that still hits the cap, the result is capped
   (`thin`).

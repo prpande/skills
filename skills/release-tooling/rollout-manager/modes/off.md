@@ -15,8 +15,8 @@ report-only. Those never trigger `off` without the user's words.
 
 ## Do it
 
-1. Run `ld_state.py` and take the live version. This works even after an
-   outside change.
+1. Run `ld_state.py` and take the live version. `off` works even after an
+   outside change, and even when the moving part serves a fixed variation.
 2. Run:
    ```
    python "<skill>/scripts/ld_step.py" step --folder <f> --to 0 --expect-version <live version>

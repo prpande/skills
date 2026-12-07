@@ -49,6 +49,8 @@ def render(template, since, until, *, sites=None, exclusions=""):
 
 
 def pull_raw(query_fn, template, since, until, *, cap=CAP, min_span_ms=60_000, sites=None):
+    if not re.search(r"\bLIMIT\s+MAX\b", template, re.I):
+        raise rm_common.UsageError(f"a raw query needs LIMIT MAX, or New Relic truncates it silently: {template}")
     rows = query_fn(render(template, since, until, sites=sites))
     if len(rows) < cap:
         return rows, False

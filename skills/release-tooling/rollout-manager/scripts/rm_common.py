@@ -1,4 +1,5 @@
 """Shared I/O for the rollout-manager scripts: JSON files, time, CLI calls."""
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -63,6 +64,43 @@ def write_json_atomic(path, obj, *, sleep=time.sleep):
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
+
+
+class Locked(Exception):
+    """Another process holds the state lock."""
+
+
+LOCK_TIMEOUT = 10.0
+LOCK_STALE_S = 600
+
+
+@contextlib.contextmanager
+def state_lock(path, *, sleep=time.sleep):
+    lock = pathlib.Path(f"{path}.lock")
+    deadline = time.monotonic() + LOCK_TIMEOUT
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
+                    lock.unlink()
+                    continue
+            except FileNotFoundError:
+                continue
+            if time.monotonic() >= deadline:
+                raise Locked(f"{path} is locked by another process ({lock})") from None
+            sleep(0.05)
+    try:
+        os.write(fd, str(os.getpid()).encode())
+        os.close(fd)
+        yield
+    finally:
+        try:
+            lock.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def load_doc(path, kind):

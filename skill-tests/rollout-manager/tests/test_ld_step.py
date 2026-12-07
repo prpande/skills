@@ -2,8 +2,10 @@ import contextlib
 import io
 import json
 import pathlib
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import fakes
 import ld_step
@@ -17,7 +19,7 @@ def clock():
     return T
 
 
-class StepTests(unittest.TestCase):
+class StepBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -40,6 +42,8 @@ class StepTests(unittest.TestCase):
         return ld_step.step(folder, to, expect_version=version, how=how, quote="go",
                             run=ld, ldcli="ldcli", clock=clock, **kw)
 
+
+class StepTests(StepBase):
     def test_fallthrough_step_weights_and_state(self):
         folder = self.folder(state=self.state_at(10))
         ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10, bucket_by="siteId"))
@@ -111,7 +115,7 @@ class StepTests(unittest.TestCase):
 
         folder = fakes.make_folder(pathlib.Path(self.tmp.name) / "fixed")
         ld = fakes.FakeLd(fakes.flag_json(fixed=1))
-        code, result = self.step(folder, ld, 25)
+        code, result = self.step(folder, ld, 25, how="auto", decide=allow(25))
         self.assertEqual(code, 1)
         self.assertIn("fixed", result["reason"])
         self.assertEqual(ld.updates, [])
@@ -180,6 +184,130 @@ class StepTests(unittest.TestCase):
             self.step(folder, ld, 10, version=10, how="off")
 
 
+def allow(next_pct):
+    return lambda folder, *, now_ms, live_version: {
+        "allowed": True, "next": next_pct, "conditions": []}
+
+
+def deny(*names):
+    return lambda folder, *, now_ms, live_version: {
+        "allowed": False, "next": 25, "conditions": [{"name": n, "ok": False} for n in names]}
+
+
+class AuthorityTests(StepBase):
+    def test_auto_needs_policy_allowed(self):
+        folder = self.folder(state=self.state_at(10))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10))
+        code, result = self.step(folder, ld, 25, how="auto", decide=deny("dwell_passed"))
+        self.assertEqual(code, 1)
+        self.assertIn("dwell_passed", result["reason"])
+        self.assertEqual(ld.updates, [])
+
+    def test_auto_only_to_policy_next(self):
+        folder = self.folder(state=self.state_at(10))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10))
+        code, result = self.step(folder, ld, 50, how="auto", decide=allow(25))
+        self.assertEqual(code, 1)
+        self.assertIn("25", result["reason"])
+        self.assertEqual(ld.updates, [])
+        code, result = self.step(folder, ld, 25, how="auto", decide=allow(25))
+        self.assertEqual(code, 0, result)
+
+    def test_go_needs_quote(self):
+        folder = self.folder(state=self.state_at(10))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10))
+        code, result = ld_step.step(folder, 25, expect_version=5, how="go", quote=" ", comment="c",
+                                    run=ld, ldcli="ldcli", clock=clock)
+        self.assertEqual(code, 1)
+        self.assertIn("quote", result["reason"])
+        self.assertEqual(ld.updates, [])
+
+    def test_go_refuses_outside_change_but_off_does_not(self):
+        folder = self.folder(state=self.state_at(10, version=5))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10, version=7))
+        code, result = self.step(folder, ld, 25, version=7)
+        self.assertEqual(code, 1)
+        self.assertIn("adopt", result["reason"])
+        self.assertEqual(ld.updates, [])
+        code, result = self.step(folder, ld, 0, version=7, how="off", comment="flag-off")
+        self.assertEqual(code, 0, result)
+
+    def test_fixed_variation_go_and_off_convert_auto_refuses(self):
+        folder = self.folder(state=self.state_at(0))
+        ld = fakes.FakeLd(fakes.flag_json(fixed=1))
+        code, result = self.step(folder, ld, 1, how="auto", decide=allow(1))
+        self.assertEqual(code, 1)
+        self.assertIn("fixed", result["reason"])
+        code, result = self.step(folder, ld, 1)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(ld.updates[0]["instructions"][0]["rolloutWeights"], {"v-true": 1000, "v-false": 99000})
+
+        folder = fakes.make_folder(pathlib.Path(self.tmp.name) / "fixed-on", state=self.state_at(100, version=5))
+        ld = fakes.FakeLd(fakes.flag_json(fixed=0))
+        code, result = self.step(folder, ld, 0, how="off", comment="flag-off")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(ld.updates[0]["instructions"][0]["rolloutWeights"], {"v-true": 0, "v-false": 100000})
+
+
+class WriteFailureTests(StepBase):
+    def timing_out(self, ld, *, lands):
+        def run(argv, **kwargs):
+            if argv[1:3] == ["flags", "update"]:
+                if lands:
+                    ld(argv, **kwargs)
+                raise subprocess.TimeoutExpired(argv, 120)
+            return ld(argv, **kwargs)
+        return run
+
+    def test_update_timeout_without_write_is_refused(self):
+        folder = self.folder(state=self.state_at(10))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10))
+        code, result = ld_step.step(folder, 25, expect_version=5, how="go", quote="go", comment="c",
+                                    run=self.timing_out(ld, lands=False), ldcli="ldcli", clock=clock)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(self.read_state(folder)["flag_version"], 5)
+
+    def test_update_timeout_after_write_is_verified(self):
+        folder = self.folder(state=self.state_at(10))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10))
+        code, result = ld_step.step(folder, 25, expect_version=5, how="go", quote="go", comment="c",
+                                    run=self.timing_out(ld, lands=True), ldcli="ldcli", clock=clock)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(self.read_state(folder)["flag_version"], 6)
+
+    def test_state_save_failure_after_write_exits_2(self):
+        folder = self.folder(state=self.state_at(10))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10))
+        real = rm_common.write_json_atomic
+
+        def failing(path, obj, **kw):
+            if pathlib.Path(path).name == "state.json":
+                raise PermissionError("locked by another process")
+            return real(path, obj, **kw)
+
+        with mock.patch.object(rm_common, "write_json_atomic", failing):
+            code, result = self.step(folder, ld, 25)
+        self.assertEqual(code, 2, result)
+        self.assertTrue(any("not saved" in p for p in result["problems"]))
+
+    def test_check_recorded_during_write_is_kept(self):
+        folder = self.folder(state=self.state_at(10))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10))
+
+        def tick_records_a_check(fake):
+            state = rm_common.read_json(folder / "state.json")
+            state["checks"].append({"start": T - 2, "end": T - 1, "verdict": "clean", "session_verdict": None,
+                                    "reason": None, "report": "c.md"})
+            rm_common.write_json_atomic(folder / "state.json", state)
+
+        ld.before_update = tick_records_a_check
+        code, result = self.step(folder, ld, 25)
+        self.assertEqual(code, 0, result)
+        state = self.read_state(folder)
+        self.assertEqual(len(state["checks"]), 1)
+        self.assertEqual(state["steps"][-1]["to"], 25)
+
+
 class InitTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -217,6 +345,13 @@ class InitTests(unittest.TestCase):
         self.assertEqual(len(ld.updates), 1)
         self.assertIsNone(rm_common.read_json(self.folder / "state.json")["flag_version"])
 
+    def test_init_refuses_rollout_in_flight(self):
+        ld = fakes.FakeLd(fakes.flag_json(on=True, fallthrough_pct=10))
+        code, result = ld_step.init(self.folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
+        self.assertEqual(code, 1)
+        self.assertIn("adopt", result["reason"])
+        self.assertEqual(ld.updates, [])
+
     def test_init_requires_quote(self):
         ld = fakes.FakeLd(fakes.flag_json(on=False, fixed=0))
         code, _ = ld_step.init(self.folder, quote="", run=ld, ldcli="ldcli", clock=clock)
@@ -232,7 +367,7 @@ class MainTests(unittest.TestCase):
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                 code = ld_step.main(["step", "--folder", str(folder), "--to", "25", "--expect-version", "5",
-                                     "--comment", "c", "--how", "auto"],
+                                     "--comment", "c", "--how", "go", "--quote", "go to 25"],
                                     run=ld, which=lambda n: "ldcli", clock=clock)
                 self.assertEqual(code, 0)
                 self.assertEqual(json.loads(out.getvalue())["version"], 6)

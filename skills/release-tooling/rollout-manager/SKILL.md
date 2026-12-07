@@ -93,10 +93,10 @@ Quote it into the step record.
 | Script | 0 | 1 | 2 | 3 | 64 | 66 |
 |---|---|---|---|---|---|---|
 | `ld_state.py` | ok | — | — | — | config error | ldcli failed |
-| `ld_step.py` | verified | refused, nothing written | **written but assert failed: report now** | — | usage | ldcli failed |
+| `ld_step.py` | verified | refused, nothing written | **flag may have changed (assert failed, not saved, or unknown): report now** | — | usage | ldcli failed |
 | `ld_served.py` | as expected | not as expected | — | — | config error | CLI failed |
 | `nr_gate.py` | clean | trip | hard | thin | config error | newrelic failed |
-| `rollout_state.py` | ok | refused | — | — | usage | — |
+| `rollout_state.py` | ok | refused, or state locked by another process | — | — | usage | — |
 | `policy.py` | step allowed | no automatic step (`tick.md` step 4 says what next) | — | — | config error | — |
 | `watchdog.py check` | nothing new | alerted | — | — | `--registry` not a folder | — |
 
