@@ -216,6 +216,30 @@ class NotifyAndInstallTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("/SC") + 1:argv.index("/SC") + 4], ["MINUTE", "/MO", "15"])
         self.assertEqual(argv[argv.index("/TN") + 1], "rm-test")
 
+    def test_install_windows_allows_battery(self):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return fakes.done()
+
+        code = watchdog.install(platform="win32", run=run, python_exe=r"C:\Py\python.exe",
+                                script_path=r"C:\skills\watchdog.py", task_name="rm-test")
+        self.assertEqual(code, 0)
+        argv, kwargs = calls[1]
+        self.assertEqual(argv[0], "powershell")
+        self.assertIn("-AllowStartIfOnBatteries", argv[-1])
+        self.assertIn("-DontStopIfGoingOnBatteries", argv[-1])
+        self.assertEqual(kwargs["env"]["RM_TASK"], "rm-test")
+
+    def test_install_windows_battery_failure_exits_one(self):
+        results = iter([fakes.done(), fakes.done(code=1)])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = watchdog.install(platform="win32", run=lambda a, **k: next(results),
+                                    python_exe=r"C:\Py\python.exe", script_path="w.py", task_name="rm")
+        self.assertEqual(code, 1)
+
     def test_install_posix_prints_cron_line(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):

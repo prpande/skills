@@ -176,7 +176,7 @@ def step(folder, to_pct, *, expect_version, comment, how, quote=None, env_overri
         _authorise(s, folder, before, to_pct=to_pct, how=how, quote=quote, owner_id=owner_id,
                    decide=decide or policy.decide, clock=clock)
         live = s.weights(before)
-        unchanged = how == "off" and live == target
+        unchanged = live == target and (how == "off" or "rollout" in ld_state.moving_serve(before, moving))
         if unchanged:
             after = before
         else:

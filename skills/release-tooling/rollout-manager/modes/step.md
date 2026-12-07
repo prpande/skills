@@ -28,7 +28,7 @@ it exits 1.
    `ld_step.py` enforces the authority itself:
    - it refuses unless `--owner-id` is the `owner_id` of the lease in `state.json`;
    - `auto` re-runs `policy.py` and goes only to its `next`;
-   - `go` needs `--quote`;
+   - `go` needs `--quote`, and a `go` to the percentage already live sends no write;
    - both refuse when the live version differs from the last verified one.
    A moving part that serves a fixed variation becomes a rollout only
    through `go` or `off`.

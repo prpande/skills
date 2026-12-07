@@ -8,7 +8,8 @@ parts and writes what it decided into the check report.
 1. **Countable unexpected 500s on the flag path** (`role: errors`).
    - Counted: HTTP 500 on the flag path, and 401/403/404 the change could cause.
      The example query counts all four codes; the plan narrows the list to
-     the client-visible 4xx the new path can return.
+     the client-visible 4xx the new path can return. Drop any 4xx code that
+     ordinary clients already trigger, because it counts toward `hard`.
    - Not counted:
      - 499 client cancels. They are never errors, but they stay in latency.
      - 503s, network errors and timeouts. The latency rules and the wrong-host backstop cover them.
@@ -17,8 +18,11 @@ parts and writes what it decided into the check report.
      routes that never read the flag, in the same hours. Write that evidence
      into the entry. Adding an exclusion changes `config.json`, so automatic
      steps stop until the user re-approves.
-   - **Verdict:** countable 500s at 2+ sites, or above `hard.max_rate_pct`
-     (0.1%) of flag-path rows in the interval, give `hard`. Any count above
+   - **Verdict:** countable rows at 2+ sites, or above `hard.max_rate_pct`
+     (0.1%) of flag-path rows in the interval, give `hard`. Every counted
+     code feeds that rule, 4xx included, so a 4xx code in the query can
+     switch the flag off under the grant. List only 4xx codes the change
+     could cause that never occur in ordinary traffic. Any count above
      the gate's `threshold` (0 by default) gives a trip. No flag-path rows
      in the interval (`n_source` empty or 0) gives `thin`, whatever `min_n` is.
 2. **Wrong-host backstop** (`role: wrong_host`). A host whose 503s or

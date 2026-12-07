@@ -32,6 +32,11 @@ WINDOWS_TOAST = (
     ".Show([Windows.UI.Notifications.ToastNotification]::new($x))"
 )
 
+BATTERY_SETTINGS = (
+    "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries;"
+    "Set-ScheduledTask -TaskName $env:RM_TASK -Settings $s > $null"
+)
+
 
 def _status(entry, now_ms):
     folder = rm_common.folder_paths(entry["path"])
@@ -138,7 +143,12 @@ def install(*,platform=sys.platform, run=subprocess.run, python_exe=sys.executab
     pythonw = pathlib.PureWindowsPath(python_exe).with_name("pythonw.exe")
     proc = run(["schtasks", "/Create", "/F", "/SC", "MINUTE", "/MO", "15", "/TN", task_name,
                 "/TR", f'"{pythonw}" "{script_path}" check'], **_SCHTASKS_KWARGS)
-    return _scheduler_result("install", proc)
+    code = _scheduler_result("install", proc)
+    if code != 0:
+        return code
+    battery = run(["powershell", "-NoProfile", "-NonInteractive", "-Command", BATTERY_SETTINGS],
+                  env={**os.environ, "RM_TASK": task_name}, **_SCHTASKS_KWARGS)
+    return _scheduler_result("install (battery settings)", battery)
 
 
 def uninstall(*, platform=sys.platform, run=subprocess.run, task_name=DEFAULT_TASK):

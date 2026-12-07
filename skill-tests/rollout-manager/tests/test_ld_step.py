@@ -237,6 +237,15 @@ class OffAndBucketingTests(StepBase):
         self.assertEqual(code, 1)
         self.assertIn("adopt", result["reason"])
 
+    def test_go_to_the_live_percentage_writes_nothing(self):
+        folder = self.folder(state=self.state_at(10))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10))
+        code, result = self.step(folder, ld, 10)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(ld.updates, [])
+        self.assertEqual(result["version"], 5)
+        self.assertEqual(self.read_state(folder)["flag_version"], 5)
+
     def test_live_rollout_bucketing_is_kept(self):
         config = fakes.example_config()
         config["flag"]["bucket_by"] = "siteId"

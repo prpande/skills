@@ -48,7 +48,10 @@ it is history, not a gap.
 
 ## 5. Plan from here
 
-Follow `modes/plan.md` sections 2–8, skipping step 0 and the 1% step:
+Follow `modes/plan.md` sections 2–6 and 8. Do only item 0 of section 7, the
+lease claim, and skip its items 1–4 (the test environment, production init,
+served values and the 1% step). Without the lease every auto or go step is
+refused and `tick` ignores the rollout:
 - The current step is the calibration step.
 - Approval covers no step at all.
 - The first check that starts after approval is the calibration check.

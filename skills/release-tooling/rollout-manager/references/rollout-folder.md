@@ -27,7 +27,7 @@ value. Times are epoch milliseconds, UTC. Weights are thousandths, so 1% =
 | `flag.project`, `flag.environment`, `flag.key` | LaunchDarkly project, environment and flag key |
 | `flag.kind` | `backend` or `app` (see `app-read.md`) |
 | `flag.new_path_variation` | the variation value that means "new path", usually `true` |
-| `flag.moving_part` | `"fallthrough"` or `{"rule_id": "<rule _id>"}`: the only part a step changes |
+| `flag.moving_part` | `"fallthrough"` or `{"rule_id": "<rule _id>"}`: the only part a step changes. One rule id serves every environment: LaunchDarkly may generate rule ids per environment, so a rule-moving flag whose test environment uses another id cannot run `ld_step.py` there (`--environment`), and step 0 on that environment applies only to a fallthrough moving part |
 | `flag.rule_label` | optional, e.g. `"iOS {pct}%"`: a rule step also renames the rule |
 | `flag.context_kind`, `flag.bucket_by` | the rollout's context kind and bucket attribute (`null` = key) |
 | `flag.version_ceiling` | share of traffic that can read the flag at all: 1.0 for backend, the wired-build share for app flags |

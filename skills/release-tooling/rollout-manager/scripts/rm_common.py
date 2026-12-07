@@ -86,13 +86,14 @@ def state_lock(path, *, sleep=time.sleep):
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
-        except (FileExistsError, PermissionError):
+        except (FileExistsError, PermissionError) as error:
             try:
                 if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
                     lock.unlink()
                     continue
             except FileNotFoundError:
-                continue
+                if isinstance(error, FileExistsError):
+                    continue
             except PermissionError:
                 pass
             if time.monotonic() >= deadline:

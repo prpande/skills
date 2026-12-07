@@ -157,6 +157,14 @@ class RmCommonTests(unittest.TestCase):
                     with rm_common.state_lock(state):
                         pass
 
+    def test_state_lock_raises_locked_when_create_is_denied_and_no_lock_file(self):
+        state = self.dir / "state.json"
+        with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0):
+            with mock.patch.object(rm_common.os, "open", side_effect=PermissionError("denied")):
+                with self.assertRaises(rm_common.Locked):
+                    with rm_common.state_lock(state):
+                        pass
+
     def test_exit_for(self):
         self.assertEqual(rm_common.exit_for(rm_common.UsageError("x")), 64)
         self.assertEqual(rm_common.exit_for(rm_common.Unavailable("x")), 66)
