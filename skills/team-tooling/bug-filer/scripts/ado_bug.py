@@ -617,6 +617,111 @@ def cmd_iteration(args) -> int:
     return 0
 
 
+def _today() -> str:
+    return datetime.date.today().isoformat()
+
+
+def _edit_url(org: str, project: str, id: int) -> str:
+    return f"https://dev.azure.com/{quote(org, safe='')}/{quote(project, safe='')}/_workitems/edit/{id}"
+
+
+def _read_draft(path: pathlib.Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write_draft(path: pathlib.Path, draft: dict) -> None:
+    path.write_text(json.dumps(draft, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _readback(client: AdoClient, id: int) -> dict:
+    items = get_items(client, [id])
+    if not items:
+        raise AdoError(404, f"work item {id} not found on read-back")
+    return items[0]
+
+
+def _patch(client: AdoClient, id: int, ops: list[dict]) -> None:
+    client.request("PATCH", f"wit/workitems/{id}", api_version=API_VERSIONS["workitems"], body=ops,
+                   content_type="application/json-patch+json")
+
+
+def _record(args, id: int, draft: dict, diffs: list[str], state: str = "") -> int:
+    upsert_entry(bug_filer_home(), {
+        "org": args.org, "project": args.project, "id": id,
+        "kind": "verify-mismatch" if diffs else "filed", "area": draft["area"], "pbi": draft.get("pbi"),
+        "filed": _today(), "state": state, "comments": 0, "assigned": "no", "checked": _today(),
+        "note": "; ".join(diffs)})
+    print(f"{id} {_edit_url(args.org, args.project, id)}")
+    for diff in diffs:
+        print(f"MISMATCH: {diff}", file=sys.stderr)
+    return 4 if diffs else 0
+
+
+def cmd_create(args) -> int:
+    path = pathlib.Path(args.draft)
+    draft = _read_draft(path)
+    if (draft.get("org", "").lower(), draft.get("project", "").lower()) != (args.org.lower(), args.project.lower()):
+        raise CliExit(1, f"draft targets {draft.get('org')}/{draft.get('project')}, "
+                         f"not {args.org}/{args.project}")
+    if draft.get("created_id"):
+        raise CliExit(1, f"draft was already filed as {draft['created_id']}; fix it with update, never create again")
+    errors = validate_draft(draft)
+    if errors:
+        raise CliExit(1, "draft not filed:\n" + "\n".join(f"ERROR: {e}" for e in errors))
+    client = make_client(args)
+    created = client.request("POST", "wit/workitems/$Bug", api_version=API_VERSIONS["workitems"],
+                             body=build_create_patch(draft), content_type="application/json-patch+json")
+    id = created["id"]
+    _write_draft(path, {**draft, "created_id": id})
+    try:
+        item = _readback(client, id)
+    except AdoError as e:
+        return _record(args, id, draft, [f"read-back did not complete: {e}"])
+    return _record(args, id, draft, diff_readback(draft, item), item["fields"].get("System.State", ""))
+
+
+def cmd_update(args) -> int:
+    draft = _read_draft(pathlib.Path(args.draft))
+    client = make_client(args)
+    _patch(client, args.id, build_update_patch(draft, _readback(client, args.id)))
+    item = _readback(client, args.id)
+    diffs = diff_readback(draft, item)
+    upsert_entry(bug_filer_home(), {"org": args.org, "project": args.project, "id": args.id,
+                                    "kind": "verify-mismatch" if diffs else "filed", "note": "; ".join(diffs),
+                                    "state": item["fields"].get("System.State", ""), "checked": _today()})
+    for diff in diffs:
+        print(f"MISMATCH: {diff}", file=sys.stderr)
+    print(f"{args.id} {_edit_url(args.org, args.project, args.id)}")
+    return 4 if diffs else 0
+
+
+def cmd_comment(args) -> int:
+    text = pathlib.Path(args.file).read_text(encoding="utf-8")
+    client = make_client(args)
+    target = _readback(client, args.id)
+    posted = client.request("POST", f"wit/workItems/{args.id}/comments", api_version=API_VERSIONS["comments"],
+                            body={"text": text})
+    stored = client.request("GET", f"wit/workItems/{args.id}/comments/{posted['id']}",
+                            api_version=API_VERSIONS["comments"])
+    wanted, got = parse_html(text), parse_html(stored.get("text") or "")
+    missing = ([f"heading {h}" for h in _missing_in_order([h for h, _ in wanted.sections],
+                                                           [h for h, _ in got.sections])]
+               + [f"link {u}" for u in _missing_in_order(wanted.links, got.links)])
+    if args.related and (RELATED, args.related) not in _current_relations(target):
+        _patch(client, args.id, [_relation_op({"org": args.org}, RELATED, args.related)])
+    if missing:
+        print("MISMATCH: comment missing " + ", ".join(missing), file=sys.stderr)
+        return 4
+    fields = target.get("fields", {})
+    upsert_entry(bug_filer_home(), {
+        "org": args.org, "project": args.project, "id": args.id, "kind": "commented",
+        "area": fields.get("System.AreaPath"), "pbi": args.related, "filed": _today(),
+        "state": fields.get("System.State"), "comments": 0, "assigned": "no", "checked": _today(), "note": ""},
+        only_if_absent=True)
+    print(f"comment {posted['id']} on {_edit_url(args.org, args.project, args.id)}")
+    return 0
+
+
 def _add_target(p: argparse.ArgumentParser) -> None:
     p.add_argument("--org", required=True)
     p.add_argument("--project", required=True)
@@ -652,6 +757,24 @@ def build_parser() -> argparse.ArgumentParser:
     _add_target(p)
     p.add_argument("--team", required=True)
     p.set_defaults(func=cmd_iteration)
+
+    p = sub.add_parser("create", help="file a Bug from a draft JSON, read it back, ledger it")
+    _add_target(p)
+    p.add_argument("--draft", required=True)
+    p.set_defaults(func=cmd_create)
+
+    p = sub.add_parser("update", help="correct a filed Bug to match its draft")
+    _add_target(p)
+    p.add_argument("--id", type=int, required=True)
+    p.add_argument("--draft", required=True)
+    p.set_defaults(func=cmd_update)
+
+    p = sub.add_parser("comment", help="add an HTML comment to a Bug, optionally a Related link")
+    _add_target(p)
+    p.add_argument("--id", type=int, required=True)
+    p.add_argument("--file", required=True)
+    p.add_argument("--related", type=int)
+    p.set_defaults(func=cmd_comment)
     return parser
 
 

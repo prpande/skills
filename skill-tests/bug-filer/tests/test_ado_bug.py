@@ -477,6 +477,124 @@ class ClientTests(AdoTestCase):
         self.assertEqual(hits, [])
 
 
+class WriteCommandTests(AdoTestCase):
+    def write_draft(self, d=None):
+        path = self.home / "draft.json"
+        path.write_text(json.dumps(d or draft()), encoding="utf-8")
+        return path
+
+    def route_create(self, stored=None, readback_status=200):
+        d = draft()
+        self.fake.on("POST", r"/wit/workitems/\$Bug\?", {"id": 501, "fields": {}})
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [stored or readback(d)]}, status=readback_status)
+
+    def posts(self):
+        return [r for r in self.fake.requests if r["method"] == "POST"]
+
+    def test_create_happy_path(self):
+        self.route_create()
+        path = self.write_draft()
+        code, out, _ = self.run_main("create", *ORG, "--draft", str(path))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.posts()), 1)
+        self.assertEqual(self.posts()[0]["headers"]["Content-type"], "application/json-patch+json")
+        self.assertIn("501 https://dev.azure.com/contoso/Widgets/_workitems/edit/501", out)
+        ledger = ado_bug.read_ledger(self.home)
+        self.assertEqual([(e["id"], e["kind"], e["pbi"]) for e in ledger], [("501", "filed", "101")])
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["created_id"], 501)
+
+    def test_create_mismatch_ledgers_and_exits_4(self):
+        self.route_create(stored=readback(draft(), **{"System.Title": "rewritten"}))
+        code, out, err = self.run_main("create", *ORG, "--draft", str(self.write_draft()))
+        self.assertEqual(code, 4)
+        self.assertIn("501", out)
+        self.assertIn("title", err)
+        e = ado_bug.read_ledger(self.home)[0]
+        self.assertEqual(e["kind"], "verify-mismatch")
+        self.assertIn("title", e["note"])
+
+    def test_create_readback_failure_still_ledgers(self):
+        self.route_create(readback_status=500)
+        code, out, _ = self.run_main("create", *ORG, "--draft", str(self.write_draft()))
+        self.assertEqual(code, 4)
+        self.assertIn("501", out)
+        e = ado_bug.read_ledger(self.home)[0]
+        self.assertEqual(e["kind"], "verify-mismatch")
+        self.assertTrue(e["note"].startswith("read-back did not complete"), e["note"])
+
+    def test_create_refuses_second_run_of_same_draft(self):
+        self.route_create()
+        path = self.write_draft()
+        self.run_main("create", *ORG, "--draft", str(path))
+        code, _, err = self.run_main("create", *ORG, "--draft", str(path))
+        self.assertEqual(code, 1)
+        self.assertIn("501", err)
+        self.assertEqual(len(self.posts()), 1)
+
+    def test_create_refuses_project_mismatch(self):
+        self.route_create()
+        code, _, _ = self.run_main("create", "--org", "contoso", "--project", "Other",
+                                   "--draft", str(self.write_draft()))
+        self.assertEqual((code, self.posts()), (1, []))
+
+    def test_create_refuses_lint_errors(self):
+        self.route_create()
+        path = self.write_draft(draft(repro_steps_html=prose("slow — very")))
+        code, _, err = self.run_main("create", *ORG, "--draft", str(path))
+        self.assertEqual((code, self.posts()), (1, []))
+        self.assertIn("dash", err)
+
+    def test_update_fixes_mismatch_entry(self):
+        ado_bug.upsert_entry(self.home, entry(501, kind="verify-mismatch", note="title: expected x"))
+        d = draft(created_id=501)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [readback(draft(), **{"System.Title": "old"})]})
+        self.fake.on("PATCH", r"/wit/workitems/501\?", {"id": 501})
+        path = self.write_draft(d)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [readback(draft())]})
+        code, _, _ = self.run_main("update", *ORG, "--id", "501", "--draft", str(path))
+        self.assertEqual(code, 0)
+        patch = [r for r in self.fake.requests if r["method"] == "PATCH"][0]
+        self.assertIn({"op": "replace", "path": "/fields/System.Title", "value": d["title"]}, patch["body"])
+        e = ado_bug.read_ledger(self.home)[0]
+        self.assertEqual((e["kind"], e["note"]), ("filed", ""))
+
+    def test_comment_ledgers_once_and_adds_related(self):
+        html_file = self.home / "comment.html"
+        html_file.write_text(f'<p>Same failure in 2.3.1: <a href="{PERMALINK}">RetryPolicy.cs</a></p>', encoding="utf-8")
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(900, relations=[])]})
+        self.fake.on("POST", r"/wit/workItems/900/comments\?", {"id": 33})
+        self.fake.on("GET", r"/wit/workItems/900/comments/33\?",
+                     {"id": 33, "text": html_file.read_text(encoding="utf-8")})
+        self.fake.on("PATCH", r"/wit/workitems/900\?", {"id": 900})
+        code, _, _ = self.run_main("comment", *ORG, "--id", "900", "--file", str(html_file), "--related", "101")
+        self.assertEqual(code, 0)
+        self.assertIn("api-version=7.1-preview.4", [r["url"] for r in self.posts()][0])
+        patches = [r for r in self.fake.requests if r["method"] == "PATCH"]
+        self.assertEqual(len(patches), 1)
+        self.assertEqual(patches[0]["body"][0]["value"]["rel"], "System.LinkTypes.Related")
+        self.assertEqual(ado_bug.read_ledger(self.home)[0]["kind"], "commented")
+
+        ado_bug.upsert_entry(self.home, entry(901, kind="filed"))
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(901, relations=[])]})
+        self.fake.on("POST", r"/wit/workItems/901/comments\?", {"id": 34})
+        self.fake.on("GET", r"/wit/workItems/901/comments/34\?",
+                     {"id": 34, "text": html_file.read_text(encoding="utf-8")})
+        self.run_main("comment", *ORG, "--id", "901", "--file", str(html_file))
+        kinds = {e["id"]: e["kind"] for e in ado_bug.read_ledger(self.home)}
+        self.assertEqual(kinds["901"], "filed")
+
+    def test_comment_readback_missing_link_exits_4(self):
+        html_file = self.home / "comment.html"
+        html_file.write_text(f'<p>See <a href="{PERMALINK}">this</a></p>', encoding="utf-8")
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(900)]})
+        self.fake.on("POST", r"/wit/workItems/900/comments\?", {"id": 33})
+        self.fake.on("GET", r"/wit/workItems/900/comments/33\?", {"id": 33, "text": "<p>See this</p>"})
+        code, _, err = self.run_main("comment", *ORG, "--id", "900", "--file", str(html_file))
+        self.assertEqual(code, 4)
+        self.assertIn("link", err)
+        self.assertEqual(ado_bug.read_ledger(self.home), [])
+
+
 class ReadCommandTests(AdoTestCase):
     def test_recent_query_and_exclusions(self):
         self.write_config()
