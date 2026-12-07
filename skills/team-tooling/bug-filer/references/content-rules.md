@@ -19,7 +19,7 @@ lint flags them for the user to judge.
 
 Use `reprosteps-template.html`: Summary, Steps to reproduce, Actual,
 Expected, Impact, Related (omit when empty), then one closing line on how
-it was found and reproduced. Actual has one bullet per mechanism with its
+it was found and reproduced, set off by an `<hr>` that ends the last section. Actual has one bullet per mechanism with its
 permalink; Expected answers each mechanism. Impact is in caller terms
 (status codes, what the user sees), names our dependent work, gives
 production sightings (where, window, attribute names), and who else is
@@ -63,7 +63,7 @@ No em or en dashes, no bullet walls, no inflated language. Run the
 
 ## Lint
 
-`ado_bug.py lint --file <html>`.
+`ado_bug.py lint --file <html>`; add `--comment` for a comment body, which has no sections.
 
 Errors (block the gate until fixed):
 
@@ -73,7 +73,9 @@ Errors (block the gate until fixed):
   missing, empty, or out of order;
 - in any URL other than a `github.com` permalink at a SHA, user info, or a
   query parameter whose name or value reads as a credential (token, key,
-  secret, sig, password, bearer).
+  secret, sig, code, password, bearer). An Azure Repos link with
+  `version=GC<40-character SHA>` is a permalink and passes;
+- a URL that does not parse.
 
 Flags (shown at the gate for the user to judge): GUID-shaped and long
 token-shaped strings in prose, and secret-shaped assignments such as

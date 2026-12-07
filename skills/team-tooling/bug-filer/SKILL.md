@@ -56,7 +56,7 @@ it, or pass it on a command line.
 
 | Subcommand | Use | Exit codes |
 |---|---|---|
-| `lint --file F` | check ReproSteps HTML | 0 clean or flags only, 1 errors |
+| `lint --file F [--comment]` | check ReproSteps HTML, or a comment body | 0 clean or flags only, 1 errors |
 | `get --org O --project P --id N` | one item as JSON | 0, 5 |
 | `recent --org O --project P --area A [--days 90]` | engineer-filed bugs in an area | 0, 3 no config |
 | `dupes --org O --project P --term T... [--tag T] [--area A]` | open and recently closed matches | 0, 3 |
@@ -92,7 +92,7 @@ Matches with `customer_reported: true` count as duplicates like any other.
 
 - Open match: draft a comment that adds the new evidence; `comment
   --related <PBI>` adds the Related link. The user picks comment or file new
-  at the gate.
+  at the gate. Lint the drafted comment with `lint --file F --comment`.
   After `comment` exits 4 or 5, read the bug's comments before any rerun;
   never rerun it blindly.
 - Closed match: file new, with a Related link to the old bug, framed as a

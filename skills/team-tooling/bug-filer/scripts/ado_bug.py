@@ -14,8 +14,9 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from html import unescape
 from html.parser import HTMLParser
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 REQUIRED_SECTIONS = ("Summary", "Steps to reproduce", "Actual", "Expected", "Impact")
 OPTIONAL_SECTIONS = ("Related",)
@@ -30,6 +31,12 @@ GUID = re.compile(r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b")
 LONG_TOKEN = re.compile(r"\b(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{32,}\b")
 SECRET_ASSIGNMENT = re.compile(r"(?i)\b(password|passwd|pwd|secret|authorization|bearer)\s*[:=]\s*\S+")
 TEXT_URL = re.compile(r"https?://[^\s\"'<>]+")
+URL_TRAILING = ".,;)]!?\"'"
+URL_ATTRIBUTES = ("href", "src", "srcset", "action", "data", "poster")
+AZURE_REPOS_COMMIT = re.compile(r"^GC[0-9a-f]{40}$")
+BARE_AMPERSAND = re.compile(r"&(?!(?:[A-Za-z][A-Za-z0-9]*|#[0-9]+|#[xX][0-9A-Fa-f]+);)")
+BLOCK_TAGS = ("p", "li", "br", "div", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol",
+              "table", "td", "th", "blockquote", "pre")
 
 
 @dataclass
@@ -54,14 +61,19 @@ class _Collector(HTMLParser):
         self._section_body: list[str] | None = None
 
     def handle_starttag(self, tag, attrs):
-        if tag == "a":
-            href = dict(attrs).get("href")
-            if href:
-                self.parsed.links.append(href)
+        values = dict(attrs)
+        for attribute in URL_ATTRIBUTES:
+            value = (values.get(attribute) or "").strip()
+            if attribute == "srcset":
+                value = value.split(",")[0].split()[0] if value else ""
+            if value:
+                self.parsed.links.append(value)
+        if tag == "hr":
+            self._close_section()
         if tag == "h3":
             self._close_section()
             self._heading = []
-        elif tag in ("p", "li", "br", "div", "tr"):
+        elif tag in BLOCK_TAGS:
             self._emit(" ")
 
     def handle_endtag(self, tag):
@@ -70,6 +82,8 @@ class _Collector(HTMLParser):
             self.parsed.sections.append((name, ""))
             self._heading = None
             self._section_body = []
+        elif tag in BLOCK_TAGS:
+            self._emit(" ")
 
     def handle_data(self, data):
         if self._heading is not None:
@@ -95,24 +109,35 @@ class _Collector(HTMLParser):
 
 def parse_html(html: str) -> Parsed:
     collector = _Collector()
-    collector.feed(html)
-    collector.close()
+    try:
+        collector.feed(BARE_AMPERSAND.sub("&amp;", html))
+        collector.close()
+    except (AssertionError, ValueError):
+        return Parsed(text=" ".join(unescape(re.sub(r"<[^>]*>", " ", html)).split()))
     return collector.parsed
 
 
 def _urls(parsed: Parsed) -> list[str]:
     seen: list[str] = []
-    for url in parsed.links + TEXT_URL.findall(parsed.text):
+    text_urls = [url.rstrip(URL_TRAILING) for url in TEXT_URL.findall(parsed.text)]
+    for url in parsed.links + text_urls:
         if url not in seen:
             seen.append(url)
     return seen
 
 
 def _credential_problem(url: str) -> str | None:
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "malformed URL"
     if "@" in parts.netloc:
         return "user info in URL"
-    for name, value in parse_qsl(parts.query, keep_blank_values=True):
+    for pair in re.split(r"[&;]", parts.query):
+        name, _, value = pair.partition("=")
+        name, value = unquote(name), unquote(value)
+        if name.lower() == "version" and AZURE_REPOS_COMMIT.match(value):
+            continue
         if CREDENTIAL_NAME.search(name) or CREDENTIAL_VALUE.match(value):
             return f"credential-shaped query parameter '{name}'"
     return None
@@ -174,7 +199,7 @@ def lint(html: str, *, sections: bool = True) -> LintResult:
 
 
 def cmd_lint(args) -> int:
-    result = lint(pathlib.Path(args.file).read_text(encoding="utf-8"))
+    result = lint(pathlib.Path(args.file).read_text(encoding="utf-8"), sections=not args.comment)
     for error in result.errors:
         print(f"ERROR: {error}")
     for flag in result.flags:
@@ -559,10 +584,32 @@ RELATED = "System.LinkTypes.Related"
 PARENT = "System.LinkTypes.Hierarchy-Reverse"
 
 
+def _is_id(value) -> bool:
+    return (isinstance(value, int) and not isinstance(value, bool)) or (
+        isinstance(value, str) and value.isascii() and value.isdigit())
+
+
+def _draft_type_errors(draft: dict) -> list[str]:
+    errors = []
+    tags = draft.get("tags")
+    if tags and not (isinstance(tags, list) and all(isinstance(t, str) and t.strip() for t in tags)):
+        errors.append("tags must be a list of non-empty strings")
+    related = draft.get("related")
+    if related is not None and not (isinstance(related, list) and all(_is_id(i) for i in related)):
+        errors.append("related must be a list of work item ids")
+    for key in ("parent", "pbi"):
+        if draft.get(key) is not None and not _is_id(draft[key]):
+            errors.append(f"{key} must be a work item id or null")
+    return errors
+
+
 def validate_draft(draft: dict) -> list[str]:
     errors = [f"draft is missing {key}" for key in REQUIRED_DRAFT_KEYS if not draft.get(key)]
     if draft.get("severity") and draft["severity"] not in SEVERITIES:
         errors.append(f"severity must be one of {', '.join(SEVERITIES)}, not {draft['severity']}")
+    errors.extend(_draft_type_errors(draft))
+    if isinstance(draft.get("title"), str) and DASH.search(draft["title"]):
+        errors.append("title has an em or en dash")
     if draft.get("repro_steps_html"):
         errors.extend(lint(draft["repro_steps_html"]).errors)
     return errors
@@ -1024,6 +1071,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("lint", help="check a ReproSteps HTML file")
     p.add_argument("--file", required=True)
+    p.add_argument("--comment", action="store_true", help="a comment body: skip the section checks")
     p.set_defaults(func=cmd_lint)
 
     p = sub.add_parser("get", help="one work item as JSON")

@@ -18,4 +18,5 @@
 <p>Checkout returns 504 instead of 409 when a duplicate entry is posted, and the user waits 30 seconds. Our dependent work: the checkout retry PBI. Production sightings: none found in the last 7 days of checkout logs.</p>
 <h3>Related</h3>
 <p>The 412 path in the same method looks like it has the same retry; not checked.</p>
+<hr>
 <p>Found while integrating checkout with LedgerClient; reproduced with a stub HTTP handler returning 409 against 2.3.1.</p>

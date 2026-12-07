@@ -43,7 +43,7 @@ def body(summary="LedgerClient 2.3.1 retries HTTP 409 until the caller times out
     }
     names = order or list(sections)
     html = "".join(f"<h3>{n}</h3>{sections[n]}" for n in names if n in sections)
-    return html + extra + "<p>Found by code review, not yet reproduced.</p>"
+    return html + extra + "<hr><p>Found by code review, not yet reproduced.</p>"
 
 
 GOOD = body()
@@ -149,6 +149,93 @@ class LintTests(unittest.TestCase):
         self.assertIn(b"ERROR", run.stdout)
 
 
+class LintHardeningTests(unittest.TestCase):
+    SECRET = "A" * 40 + "+/"
+
+    def credential_errors(self, markup):
+        return [e for e in ado_bug.lint(prose(markup)).errors if "credential" in e]
+
+    def test_plus_in_secret_value_is_error(self):
+        url = f"https://x.example/f?data={self.SECRET}"
+        self.assertEqual(len(self.credential_errors(f'<a href="{url}">x</a>')), 1)
+
+    def test_credential_in_src_and_other_url_attributes(self):
+        url = f"https://x.example/f?sig={'a' * 8}"
+        for markup in (f'<img src="{url}">', f'<form action="{url}"></form>',
+                       f'<object data="{url}"></object>', f'<video poster="{url}"></video>',
+                       f'<img srcset="{url} 2x, https://x.example/b 1x">'):
+            with self.subTest(markup=markup):
+                self.assertEqual(len(self.credential_errors(markup)), 1)
+
+    def test_credential_in_text_url_with_trailing_punctuation(self):
+        for tail in (".", ",", ";", ")", "]", "!", "?", '"', "'"):
+            with self.subTest(tail=tail):
+                text = f"see https://x.example/f?code={self.SECRET}{tail}"
+                self.assertEqual(len(self.credential_errors(text)), 1)
+
+    def test_malformed_url_is_error_not_crash(self):
+        for markup in ('<a href="https://[tenant].api.example.com/x">x</a>',
+                       "see https://[tenant].api.example.com/x"):
+            with self.subTest(markup=markup):
+                errors = ado_bug.lint(prose(markup)).errors
+                self.assertTrue(any(e.startswith("malformed URL: ") for e in errors), errors)
+
+    def test_unknown_marked_section_does_not_crash(self):
+        html = "<h3>Summary</h3><p>before <![x]> after</p>"
+        parsed = ado_bug.parse_html(html)
+        self.assertIn("before", parsed.text)
+        self.assertIn("after", parsed.text)
+        item = {"id": 1, "fields": {"Microsoft.VSTS.TCM.ReproSteps": html}}
+        self.assertIn("before", ado_bug.summarize(item)["repro_excerpt"])
+
+    def test_adjacent_blocks_are_separated(self):
+        for html in ("<p>alpha</p><h3>Related</h3>",
+                     "<ul><li>alpha</li></ul><table><tr><td>x</td><td>y</td></tr></table>",
+                     "<blockquote>alpha</blockquote><pre>beta</pre><ol><li>g</li></ol><h4>delta</h4>"):
+            with self.subTest(html=html):
+                text = ado_bug.parse_html(html).text
+                self.assertNotRegex(text, r"alphaRelated|alphax|xy|alphabeta|betag|gdelta")
+
+    def test_text_url_is_not_glued_to_next_block(self):
+        html = body(actual=f"<p>see {PERMALINK}</p>", impact="<p>x</p>")
+        self.assertEqual(ado_bug.lint(html).errors, [])
+
+    def test_bare_ampersand_before_entity_name_keeps_href_text(self):
+        draft_html = '<a href="https://x.example/a?env=prod&region=us-east">x</a>'
+        stored_html = '<a href="https://x.example/a?env=prod&amp;region=us-east">x</a>'
+        self.assertEqual(ado_bug.parse_html(draft_html).links, ["https://x.example/a?env=prod&region=us-east"])
+        self.assertEqual(ado_bug.parse_html(draft_html).links, ado_bug.parse_html(stored_html).links)
+        self.assertEqual(ado_bug.parse_html("<p>a &#169; &copy; &amp;b &times</p>").text,
+                         "a © © &b &times")
+
+    def test_empty_impact_without_related_is_error(self):
+        html = body(impact="")
+        self.assertIn("empty section: Impact", ado_bug.lint(html).errors)
+
+    def test_closing_line_ends_last_section_with_related(self):
+        html = body(extra="<h3>Related</h3><p>The 412 path.</p>")
+        sections = dict(ado_bug.parse_html(html).sections)
+        self.assertEqual(sections["Related"], "The 412 path.")
+        self.assertEqual(sections["Impact"], "Checkout hangs for 30 seconds before failing.")
+
+    def test_azure_repos_commit_link_is_not_a_credential(self):
+        base = "https://dev.azure.com/contoso/Widgets/_git/ledger?path=/src/x.cs"
+        ok = f'<a href="{base}&version=GC{SHA}&line=42">x</a>'
+        self.assertEqual(self.credential_errors(ok), [])
+        branch = f'<a href="{base}&version=GB{"a" * 40}">x</a>'
+        self.assertEqual(len(self.credential_errors(branch)), 1)
+
+    def test_comment_flag_skips_section_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = pathlib.Path(tmp) / "c.html"
+            f.write_text("<p>New evidence: same 409 retry in 2.3.2.</p>", encoding="utf-8")
+            full = subprocess.run([sys.executable, str(SCRIPT), "lint", "--file", str(f)], capture_output=True)
+            comment = subprocess.run([sys.executable, str(SCRIPT), "lint", "--file", str(f), "--comment"],
+                                     capture_output=True)
+        self.assertEqual(full.returncode, 1)
+        self.assertEqual(comment.returncode, 0, comment.stdout)
+
+
 def draft(**overrides):
     base = {"org": "contoso", "project": "Widgets",
             "title": "LedgerClient: retries a 409 forever instead of surfacing the conflict",
@@ -185,6 +272,22 @@ class DraftTests(unittest.TestCase):
     def test_lint_error_blocks_draft(self):
         errors = ado_bug.validate_draft(draft(repro_steps_html=prose("slow — very")))
         self.assertTrue(any("dash" in e for e in errors), errors)
+
+    def test_draft_field_types(self):
+        for key, value in (("tags", "LedgerClient"), ("tags", ["a", ""]), ("tags", [1]),
+                           ("related", "101"), ("related", ["x"]), ("related", [1.5]),
+                           ("parent", "abc"), ("parent", [7]), ("pbi", 1.5), ("pbi", True)):
+            with self.subTest(key=key, value=value):
+                errors = ado_bug.validate_draft(draft(**{key: value}))
+                self.assertTrue(any(key in e for e in errors), errors)
+        for key, value in (("related", [101, "102"]), ("parent", "77"), ("parent", None), ("pbi", None), ("pbi", 5)):
+            with self.subTest(key=key, value=value):
+                self.assertEqual(ado_bug.validate_draft(draft(**{key: value})), [])
+
+    def test_title_dash_rejected(self):
+        for dash in ("\u2014", "\u2013"):
+            errors = ado_bug.validate_draft(draft(title=f"LedgerClient {dash} retries 409"))
+            self.assertIn("title has an em or en dash", errors)
 
     def test_patch_ops(self):
         ops = ado_bug.build_create_patch(draft())
