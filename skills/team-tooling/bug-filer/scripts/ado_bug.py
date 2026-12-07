@@ -108,11 +108,6 @@ def _urls(parsed: Parsed) -> list[str]:
     return seen
 
 
-def _is_sha_permalink(url: str) -> bool:
-    match = GITHUB_REF.match(url)
-    return bool(match and SHA40.match(match.group(1)))
-
-
 def _credential_problem(url: str) -> str | None:
     parts = urlsplit(url)
     if "@" in parts.netloc:
@@ -155,9 +150,10 @@ def lint(html: str, *, sections: bool = True) -> LintResult:
 
     for url in _urls(parsed):
         ref = GITHUB_REF.match(url)
-        if ref and not SHA40.match(ref.group(1)):
+        permalink = bool(ref and SHA40.match(ref.group(1)))
+        if ref and not permalink:
             result.errors.append(f"github link not at a 40-character SHA: {url}")
-        if not _is_sha_permalink(url):
+        if not permalink:
             problem = _credential_problem(url)
             if problem:
                 result.errors.append(f"{problem}: {url}")
@@ -418,7 +414,7 @@ def is_excluded(item: dict, config: dict) -> bool:
 def summarize(item: dict) -> dict:
     fields = item.get("fields", {})
     relations = item.get("relations") or []
-    parent = next((_relation_id(r) for r in relations if r.get("rel") == "System.LinkTypes.Hierarchy-Reverse"), None)
+    parent = next((_relation_id(r) for r in relations if r.get("rel") == PARENT), None)
     return {
         "id": item["id"],
         "title": fields.get("System.Title"),
@@ -431,7 +427,7 @@ def summarize(item: dict) -> dict:
         "priority": fields.get("Microsoft.VSTS.Common.Priority"),
         "tags": _tags(fields),
         "parent": parent,
-        "related": [_relation_id(r) for r in relations if r.get("rel") == "System.LinkTypes.Related"],
+        "related": [_relation_id(r) for r in relations if r.get("rel") == RELATED],
         "repro_excerpt": parse_html(fields.get("Microsoft.VSTS.TCM.ReproSteps") or "").text[:600],
     }
 
@@ -680,13 +676,16 @@ def _record(args, id: int, draft: dict, diffs: list[str], state: str = "") -> in
     return _report(args, id, diffs)
 
 
+def _refuse_on_errors(refused: str, errors: list[str]) -> None:
+    if errors:
+        raise CliExit(1, f"{refused}:\n" + "\n".join(f"ERROR: {e}" for e in errors))
+
+
 def _check_draft(args, draft: dict, refused: str) -> None:
     if (draft.get("org", "").lower(), draft.get("project", "").lower()) != (args.org.lower(), args.project.lower()):
         raise CliExit(1, f"draft targets {draft.get('org')}/{draft.get('project')}, "
                          f"not {args.org}/{args.project}")
-    errors = validate_draft(draft)
-    if errors:
-        raise CliExit(1, f"{refused}:\n" + "\n".join(f"ERROR: {e}" for e in errors))
+    _refuse_on_errors(refused, validate_draft(draft))
 
 
 def cmd_create(args) -> int:
@@ -734,9 +733,7 @@ def cmd_update(args) -> int:
 
 def cmd_comment(args) -> int:
     text = pathlib.Path(args.file).read_text(encoding="utf-8")
-    errors = lint(text, sections=False).errors
-    if errors:
-        raise CliExit(1, "comment not posted:\n" + "\n".join(f"ERROR: {e}" for e in errors))
+    _refuse_on_errors("comment not posted", lint(text, sections=False).errors)
     client = make_client(args.org, args.project)
     target = _readback(client, args.id)
     posted = client.request("POST", f"wit/workItems/{args.id}/comments", api_version=API_VERSIONS["comments"],
