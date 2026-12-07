@@ -1,6 +1,7 @@
 import base64
 import contextlib
 import datetime
+import http.client
 import http.server
 import io
 import json
@@ -103,6 +104,11 @@ class LintTests(unittest.TestCase):
                     f"{PERMALINK}?token=abc"):
             with self.subTest(url=url):
                 self.assertEqual(ado_bug.lint(prose(f'see <a href="{url}">this</a>')).errors, [])
+
+    def test_function_key_with_plus_is_error(self):
+        key = "aB3+dE5fG7hJ9kL1mN3pQ5rS7tV9wX1yZ3bC5dF7gH9j=="
+        result = ado_bug.lint(body(extra=f'<a href="https://fn.example/api/run?code={key}">log</a>'))
+        self.assertTrue(any("code" in e for e in result.errors), result.errors)
 
     def test_guid_and_long_token_in_prose_are_flags_not_errors(self):
         token = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE"
@@ -342,6 +348,8 @@ class FakeAdo:
                               "headers": dict(req.header_items()), "body": body})
         for method, pattern, status, payload, content_type in reversed(self.routes):
             if method == req.get_method() and pattern.search(req.full_url):
+                if isinstance(payload, BaseException):
+                    raise payload
                 response = FakeResponse(status, payload, content_type)
                 if status >= 300:
                     raise urllib.error.HTTPError(req.full_url, status, "err", {}, io.BytesIO(response.read()))
@@ -445,6 +453,18 @@ class ClientTests(AdoTestCase):
         self.assertIn("api-version=7.1", self.fake.urls()[0])
         self.assertNotIn("preview", self.fake.urls()[0])
         self.assertIn("api-version=7.1-preview.4", self.fake.urls()[-1])
+
+    def test_get_items_omits_unreadable_ids(self):
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(7), None]})
+        found = ado_bug.get_items(self.client(), [7, 8])
+        self.assertEqual([i["id"] for i in found], [7])
+        self.assertIn("errorPolicy=omit", self.fake.urls()[0])
+
+    def test_dropped_connection_is_ado_error_with_status_0(self):
+        self.fake.on("GET", r"/wit/workitems", http.client.RemoteDisconnected("closed"))
+        with self.assertRaises(ado_bug.AdoError) as caught:
+            self.client().request("GET", "wit/workitems/7", api_version="7.1")
+        self.assertEqual(caught.exception.status, 0)
 
     def test_redirect_is_refused_and_auth_not_forwarded(self):
         hits = []
@@ -550,6 +570,48 @@ class WriteCommandTests(AdoTestCase):
         self.assertEqual((code, self.posts()), (1, []))
         self.assertIn("dash", err)
 
+    def test_create_lost_response_exits_6_and_blocks_rerun(self):
+        self.fake.on("POST", r"/wit/workitems/\$Bug\?", TimeoutError("read timed out"))
+        path = self.write_draft()
+        code, _, err = self.run_main("create", *ORG, "--draft", str(path))
+        self.assertEqual(code, 6)
+        self.assertIn("outcome unknown", err)
+        self.assertIn("create_attempted", json.loads(path.read_text(encoding="utf-8")))
+        code, _, err = self.run_main("create", *ORG, "--draft", str(path))
+        self.assertEqual((code, len(self.posts())), (1, 1))
+        self.assertIn("create_attempted", err)
+
+    def test_create_rejected_by_ado_clears_attempt(self):
+        self.fake.on("POST", r"/wit/workitems/\$Bug\?", {"message": "TF401347: Invalid area path"}, status=400)
+        path = self.write_draft()
+        code, _, _ = self.run_main("create", *ORG, "--draft", str(path))
+        self.assertEqual(code, 5)
+        self.assertNotIn("create_attempted", json.loads(path.read_text(encoding="utf-8")))
+        self.run_main("create", *ORG, "--draft", str(path))
+        self.assertEqual(len(self.posts()), 2)
+
+    def test_update_refuses_other_id_wrong_project_or_lint_errors(self):
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [readback(draft())]})
+        self.fake.on("PATCH", r"/wit/workitems/", {"id": 1})
+        cases = [(draft(created_id=501), ORG, "999"),
+                 (draft(), ORG, "501"),
+                 (draft(created_id=501), ["--org", "contoso", "--project", "Other"], "501"),
+                 (draft(created_id=501, repro_steps_html=prose("slow — very")), ORG, "501")]
+        for d, target, id in cases:
+            code, _, _ = self.run_main("update", *target, "--id", id, "--draft", str(self.write_draft(d)))
+            self.assertEqual(code, 1, d)
+        self.assertEqual([r for r in self.fake.requests if r["method"] == "PATCH"], [])
+        self.assertEqual(ado_bug.read_ledger(self.home), [])
+
+    def test_comment_with_credential_url_is_refused(self):
+        html_file = self.home / "comment.html"
+        html_file.write_text('<p>See <a href="https://fn.example/api/x?code=abc">this</a></p>', encoding="utf-8")
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(900)]})
+        self.fake.on("POST", r"/comments\?", {"id": 33})
+        code, _, err = self.run_main("comment", *ORG, "--id", "900", "--file", str(html_file))
+        self.assertEqual((code, self.posts()), (1, []))
+        self.assertIn("code", err)
+
     def test_update_fixes_mismatch_entry(self):
         ado_bug.upsert_entry(self.home, entry(501, kind="verify-mismatch", note="title: expected x"))
         d = draft(created_id=501)
@@ -651,6 +713,17 @@ class StatusTests(AdoTestCase):
         self.assertIn("503", fetched)
         self.assertNotIn("502", fetched)
 
+    def test_unreadable_bug_does_not_stop_the_rest(self):
+        ado_bug.upsert_entry(self.home, entry(501, state="New", comments="0"))
+        ado_bug.upsert_entry(self.home, entry(502, state="New", comments="0"))
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(501), None]})
+        self.fake.on("GET", r"/comments\?", comments())
+        code, out, _ = self.run_main("status")
+        self.assertEqual(code, 0)
+        self.assertIn("#501 no change", out)
+        self.assertIn("#502 not found", out)
+
     def test_two_projects_use_their_own_client(self):
         ado_bug.upsert_entry(self.home, entry(501))
         ado_bug.upsert_entry(self.home, entry(601, org="fabrikam", project="Gadgets"))
@@ -712,6 +785,16 @@ class ReadCommandTests(AdoTestCase):
         for part in ("[System.Title] CONTAINS", "[Microsoft.VSTS.TCM.ReproSteps] CONTAINS WORDS",
                      "[System.Tags] CONTAINS"):
             self.assertIn(part, query)
+
+    def test_dupes_keeps_customer_reported_bugs_and_marks_them(self):
+        self.write_config()
+        self.fake.on("POST", r"/wit/wiql", {"workItems": [{"id": 1}, {"id": 2}]})
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(1), item(2, creator="Integration Bot")]})
+        code, out, _ = self.run_main("dupes", *ORG, "--term", "ShouldRetry")
+        self.assertEqual(code, 0)
+        self.assertEqual([(r["id"], r["customer_reported"]) for r in json.loads(out)["open"]],
+                         [(1, False), (2, True)])
 
     def test_dupes_state_case_and_retired_states(self):
         today = datetime.date(2026, 12, 7)

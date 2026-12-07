@@ -4,6 +4,7 @@ import argparse
 import base64
 import contextlib
 import datetime
+import http.client
 import json
 import os
 import pathlib
@@ -23,7 +24,7 @@ DASH = re.compile("[–—]")
 GITHUB_REF = re.compile(r"https://github\.com/[^/]+/[^/]+/(?:blob|tree)/([^/?#\"'\s]+)")
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 CREDENTIAL_NAME = re.compile(
-    r"(?i)(token|secret|password|passwd|bearer|signature|^sig$|(^|[_-])(api|access|subscription)?[_-]?key$)")
+    r"(?i)(token|secret|password|passwd|bearer|signature|^sig$|^code$|(^|[_-])(api|access|subscription)?[_-]?key$)")
 CREDENTIAL_VALUE = re.compile(r"^[A-Za-z0-9+/_=-]{40,}$")
 GUID = re.compile(r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b")
 LONG_TOKEN = re.compile(r"\b(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{32,}\b")
@@ -143,7 +144,7 @@ def _snippet(text: str, start: int, end: int) -> str:
     return text[max(0, start - 20):end + 20]
 
 
-def lint(html: str) -> LintResult:
+def lint(html: str, *, sections: bool = True) -> LintResult:
     parsed = parse_html(html)
     result = LintResult()
 
@@ -161,7 +162,8 @@ def lint(html: str) -> LintResult:
             if problem:
                 result.errors.append(f"{problem}: {url}")
 
-    result.errors.extend(_section_errors(parsed.sections))
+    if sections:
+        result.errors.extend(_section_errors(parsed.sections))
 
     for match in GUID.finditer(parsed.text):
         result.flags.append(f"GUID-shaped string: {match.group(0)}")
@@ -242,11 +244,13 @@ class AdoClient:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             response = self._open(req, timeout=60)
+            raw = response.read()
         except urllib.error.HTTPError as e:
             raise AdoError(e.code, _http_error_message(e, method, path)) from None
         except urllib.error.URLError as e:
             raise AdoError(0, f"ADO unreachable on {method} {path}: {e.reason}") from None
-        raw = response.read()
+        except (OSError, http.client.HTTPException) as e:
+            raise AdoError(0, f"ADO connection lost on {method} {path}: {type(e).__name__}") from None
         if "json" not in (response.headers.get("Content-Type") or ""):
             raise AdoError(response.status, AUTH_FAILED.format(status=response.status))
         return json.loads(raw) if raw else {}
@@ -387,8 +391,9 @@ def get_items(client: AdoClient, ids: list[int]) -> list[dict]:
     for start in range(0, len(ids), BATCH_LIMIT):
         chunk = ids[start:start + BATCH_LIMIT]
         result = client.request("GET", "wit/workitems", api_version=API_VERSIONS["workitems"],
-                                params={"ids": ",".join(map(str, chunk)), "$expand": "relations"})
-        items.extend(result.get("value", []))
+                                params={"ids": ",".join(map(str, chunk)), "$expand": "relations",
+                                        "errorPolicy": "omit"})
+        items.extend(i for i in result.get("value", []) if i)
     return items
 
 
@@ -595,9 +600,10 @@ def cmd_dupes(args) -> int:
         clauses.append(f"[System.Tags] CONTAINS {wiql_literal(tag)}")
     query = ("SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project "
              "AND [System.WorkItemType] = 'Bug' AND (" + " OR ".join(clauses) + ")")
-    items = [i for i in get_items(client, run_wiql(client, query)) if not is_excluded(i, config)]
+    items = get_items(client, run_wiql(client, query))
     split = split_dupes(items, state_categories(client), datetime.date.today())
-    _print_json({kind: [summarize(i) | {"in_area": _under(args.area, i["fields"].get("System.AreaPath"))}
+    _print_json({kind: [summarize(i) | {"in_area": _under(args.area, i["fields"].get("System.AreaPath")),
+                                        "customer_reported": is_excluded(i, config)}
                         for i in found] for kind, found in split.items()})
     return 0
 
@@ -674,20 +680,34 @@ def _record(args, id: int, draft: dict, diffs: list[str], state: str = "") -> in
     return _report(args, id, diffs)
 
 
-def cmd_create(args) -> int:
-    path = pathlib.Path(args.draft)
-    draft = _read_draft(path)
+def _check_draft(args, draft: dict, refused: str) -> None:
     if (draft.get("org", "").lower(), draft.get("project", "").lower()) != (args.org.lower(), args.project.lower()):
         raise CliExit(1, f"draft targets {draft.get('org')}/{draft.get('project')}, "
                          f"not {args.org}/{args.project}")
-    if draft.get("created_id"):
-        raise CliExit(1, f"draft was already filed as {draft['created_id']}; fix it with update, never create again")
     errors = validate_draft(draft)
     if errors:
-        raise CliExit(1, "draft not filed:\n" + "\n".join(f"ERROR: {e}" for e in errors))
+        raise CliExit(1, f"{refused}:\n" + "\n".join(f"ERROR: {e}" for e in errors))
+
+
+def cmd_create(args) -> int:
+    path = pathlib.Path(args.draft)
+    draft = _read_draft(path)
+    _check_draft(args, draft, "draft not filed")
+    if draft.get("created_id"):
+        raise CliExit(1, f"draft was already filed as {draft['created_id']}; fix it with update, never create again")
+    if draft.get("create_attempted"):
+        raise CliExit(1, f"an earlier create of this draft ({draft['create_attempted']}) may have filed it; "
+                         "search for the title, then remove create_attempted from the draft to retry")
     client = make_client(args.org, args.project)
-    created = client.request("POST", "wit/workitems/$Bug", api_version=API_VERSIONS["workitems"],
-                             body=build_create_patch(draft), content_type="application/json-patch+json")
+    _write_draft(path, {**draft, "create_attempted": datetime.datetime.now().isoformat(timespec="seconds")})
+    try:
+        created = client.request("POST", "wit/workitems/$Bug", api_version=API_VERSIONS["workitems"],
+                                 body=build_create_patch(draft), content_type="application/json-patch+json")
+    except AdoError as e:
+        if 400 <= e.status < 500:
+            _write_draft(path, draft)
+            raise
+        raise CliExit(6, f"create outcome unknown: {e}; search for the title before any retry") from None
     id = created["id"]
     _write_draft(path, {**draft, "created_id": id})
     try:
@@ -699,6 +719,10 @@ def cmd_create(args) -> int:
 
 def cmd_update(args) -> int:
     draft = _read_draft(pathlib.Path(args.draft))
+    _check_draft(args, draft, "bug not updated")
+    if draft.get("created_id") != args.id:
+        raise CliExit(1, f"draft was filed as {draft.get('created_id')}, not {args.id}; update only the bug "
+                         "this draft created")
     client = make_client(args.org, args.project)
     _patch(client, args.id, build_update_patch(draft, _readback(client, args.id)))
     item = _readback(client, args.id)
@@ -710,6 +734,9 @@ def cmd_update(args) -> int:
 
 def cmd_comment(args) -> int:
     text = pathlib.Path(args.file).read_text(encoding="utf-8")
+    errors = lint(text, sections=False).errors
+    if errors:
+        raise CliExit(1, "comment not posted:\n" + "\n".join(f"ERROR: {e}" for e in errors))
     client = make_client(args.org, args.project)
     target = _readback(client, args.id)
     posted = client.request("POST", f"wit/workItems/{args.id}/comments", api_version=API_VERSIONS["comments"],

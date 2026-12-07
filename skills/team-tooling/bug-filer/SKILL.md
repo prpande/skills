@@ -61,9 +61,9 @@ it, or pass it on a command line.
 | `recent --org O --project P --area A [--days 90]` | engineer-filed bugs in an area | 0, 3 no config |
 | `dupes --org O --project P --term T... [--tag T] [--area A]` | open and recently closed matches | 0, 3 |
 | `iteration --org O --project P --team T` | team's current sprint | 0, 1 unknown team |
-| `create --org O --project P --draft D` | file, read back, ledger | 0, 1 refused, 4 mismatch |
-| `update --org O --project P --id N --draft D` | correct a filed bug | 0, 4 |
-| `comment --org O --project P --id N --file F [--related PBI]` | comment on a match | 0, 4 |
+| `create --org O --project P --draft D` | file, read back, ledger | 0, 1 refused, 4 mismatch, 6 outcome unknown |
+| `update --org O --project P --id N --draft D` | correct the bug this draft created | 0, 1 refused, 4 |
+| `comment --org O --project P --id N --file F [--related PBI]` | comment on a match | 0, 1 lint errors, 4 |
 | `status` | movement on every tracked bug | 0 |
 
 Exit 2 is a usage error or a missing PAT; 5 is an ADO HTTP or auth error.
@@ -88,6 +88,7 @@ review, not yet reproduced".
 Run `dupes` with the component tag and the exact symbol names from the
 evidence (class and method names), not only title words, with `--area` set
 to the owning area. Also search the team's Slack channel for the symptom.
+Matches with `customer_reported: true` count as duplicates like any other.
 
 - Open match: draft a comment that adds the new evidence; `comment
   --related <PBI>` adds the Related link. The user picks comment or file new
@@ -141,7 +142,11 @@ Then stop. Proceed only on the user's answer to this message.
 Save the draft JSON to a file and run `create`. Exit 0: the bug is filed,
 read back, and ledgered. Exit 4: the bug exists but differs from the draft
 (or the read-back failed); fix the draft and run `update` with the printed
-id. Exit 1: nothing was created; fix the draft and lint again.
+id. Exit 1, or exit 5 with an HTTP 4xx: nothing was created; fix the draft
+and lint again. Exit 6: ADO may have created the bug before the connection
+dropped. Run `dupes --term "<exact title>"`; if the bug is there, put its id
+in the draft as `created_id` and continue with `update`. If it is not,
+remove `create_attempted` from the draft and run `create` once more.
 
 ### 8. Slack ask
 
@@ -176,4 +181,4 @@ Removed state. Nothing else from the flow runs.
 | "Security means Severity 1 or a special route" | `security` tag, Severity 2 when exploitable, never 1, vague Slack ask. |
 | "Title search is enough for dupes" | `dupes` with symbol names across the project. |
 | "The team lead is online, I'll post in their channel" | Draft it; send only to the user's outbox. |
-| "create failed half way, run it again" | Never. `update` the printed id. |
+| "create failed half way, run it again" | Never. `update` the printed id; on exit 6 search for the title first. |
