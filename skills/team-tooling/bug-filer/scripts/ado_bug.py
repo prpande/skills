@@ -188,6 +188,7 @@ API_VERSIONS = {"workitems": "7.1", "wiql": "7.1", "states": "7.1", "iterations"
                 "comments": "7.1-preview.4"}
 ADO_HOST = "https://dev.azure.com"
 BATCH_LIMIT = 200
+COMMENT_PAGE_SIZE = 200
 CLOSED_CATEGORIES = ("Completed", "Removed")
 AUTH_FAILED = "ADO auth failed (HTTP {status}); check AZURE_DEVOPS_EXT_PAT"
 _OPENER = None
@@ -306,34 +307,79 @@ LEDGER_FILE = "filed.md"
 CELL_SPLIT = re.compile(r"(?<!\\)\|")
 
 
+LOCK_WAIT_MARGIN = 5
+REPLACE_ATTEMPTS = 5
+
+
+def _break_stale_lock(lock: pathlib.Path, stale_after: float) -> bool:
+    """True when the lock is gone or was removed, so the caller should retry at once."""
+    try:
+        if time.time() - os.stat(lock).st_mtime <= stale_after:
+            return False
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    aside = lock.with_name(f"{lock.name}.{os.getpid()}.{time.monotonic_ns()}.stale")
+    try:
+        os.replace(lock, aside)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    try:
+        caught_fresh = time.time() - os.stat(aside).st_mtime <= stale_after
+    except OSError:
+        caught_fresh = False
+    if caught_fresh:
+        with contextlib.suppress(OSError):
+            os.link(aside, lock)
+    with contextlib.suppress(OSError):
+        os.remove(aside)
+    return not caught_fresh
+
+
+def _release_lock(lock: pathlib.Path, token: str) -> None:
+    try:
+        if lock.read_text(encoding="utf-8") == token:
+            os.remove(lock)
+    except OSError:
+        pass
+
+
 @contextlib.contextmanager
-def ledger_lock(home: pathlib.Path, timeout: float = 30, stale_after: float = 120):
+def ledger_lock(home: pathlib.Path, timeout: float | None = None, stale_after: float = 120):
     lock = home / (LEDGER_FILE + ".lock")
-    deadline = time.monotonic() + timeout
+    token = f"{os.getpid()}.{time.monotonic_ns()}"
+    deadline = time.monotonic() + (stale_after + LOCK_WAIT_MARGIN if timeout is None else timeout)
     while True:
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
-        except FileExistsError:
-            try:
-                if time.time() - os.stat(lock).st_mtime > stale_after:
-                    os.remove(lock)
-                    continue
-            except FileNotFoundError:
+        except (FileExistsError, PermissionError):
+            if _break_stale_lock(lock, stale_after):
                 continue
             if time.monotonic() > deadline:
                 raise TimeoutError(f"ledger lock held: {lock}") from None
             time.sleep(0.05)
     try:
-        yield
+        os.write(fd, token.encode())
     finally:
         os.close(fd)
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(lock)
+    try:
+        yield
+    finally:
+        _release_lock(lock, token)
 
 
 def _cell(value) -> str:
     return " ".join(str(value if value is not None else "").split()).replace("|", "\\|")
+
+
+def _is_header_row(cells: list[str]) -> bool:
+    if all(re.fullmatch(r":?-+:?", c) for c in cells):
+        return True
+    return bool(cells) and cells[0].lower() == "org"
 
 
 def read_ledger(home: pathlib.Path) -> list[dict]:
@@ -342,9 +388,11 @@ def read_ledger(home: pathlib.Path) -> list[dict]:
         return []
     entries = []
     for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.startswith("|") or line.startswith("|---") or line.startswith("| org |"):
+        if not line.startswith("|"):
             continue
         cells = [c.strip().replace("\\|", "|") for c in CELL_SPLIT.split(line.strip())[1:-1]]
+        if _is_header_row(cells):
+            continue
         entries.append(dict(zip(LEDGER_COLUMNS, cells + [""] * (len(LEDGER_COLUMNS) - len(cells)))))
     return entries
 
@@ -360,7 +408,14 @@ def _atomic_write(path: pathlib.Path, text: str) -> None:
     temp = path.with_name(path.name + ".tmp")
     with open(temp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
-    os.replace(temp, path)
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:
+            if attempt == REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(0.1)
 
 
 def _ledger_key(entry: dict) -> tuple[str, str, str]:
@@ -368,7 +423,7 @@ def _ledger_key(entry: dict) -> tuple[str, str, str]:
 
 
 def upsert_entry(home: pathlib.Path, entry: dict, *, only_if_absent: bool = False,
-                 timeout: float = 30, stale_after: float = 120) -> None:
+                 timeout: float | None = None, stale_after: float = 120) -> None:
     with ledger_lock(home, timeout=timeout, stale_after=stale_after):
         entries = read_ledger(home)
         key = _ledger_key(entry)
@@ -403,12 +458,17 @@ def run_wiql(client: AdoClient, query: str) -> list[int]:
 
 def get_items(client: AdoClient, ids: list[int]) -> list[dict]:
     items = []
+    omitted = 0
     for start in range(0, len(ids), BATCH_LIMIT):
         chunk = ids[start:start + BATCH_LIMIT]
         result = client.request("GET", "wit/workitems", api_version=API_VERSIONS["workitems"],
                                 params={"ids": ",".join(map(str, chunk)), "$expand": "relations",
                                         "errorPolicy": "omit"})
-        items.extend(i for i in result.get("value", []) if i)
+        found = [i for i in result.get("value", []) if i]
+        omitted += len(chunk) - len(found)
+        items.extend(found)
+    if omitted:
+        print(f"{omitted} work items could not be read and were left out", file=sys.stderr)
     return items
 
 
@@ -881,14 +941,25 @@ def _first_line(html: str) -> str:
     return ""
 
 
+def _comment_thread(client: AdoClient, id: int) -> tuple[list[dict], int]:
+    thread = []
+    params = {"$top": COMMENT_PAGE_SIZE, "order": "asc"}
+    while True:
+        found = client.request("GET", f"wit/workItems/{id}/comments", api_version=API_VERSIONS["comments"],
+                               params=params)
+        thread.extend(found.get("comments", []))
+        token = found.get("continuationToken")
+        if not token:
+            return thread, found.get("totalCount", len(thread))
+        params = {**params, "continuationToken": token}
+
+
 def _status_entry(home: pathlib.Path, client: AdoClient, entry: dict, item: dict) -> list[str]:
     fields = item.get("fields", {})
     id = entry["id"]
     state = fields.get("System.State", "")
     assignee = (fields.get("System.AssignedTo") or {}).get("displayName")
-    found = client.request("GET", f"wit/workItems/{id}/comments", api_version=API_VERSIONS["comments"],
-                           params={"$top": 200, "order": "asc"})
-    thread = found.get("comments", [])
+    thread, total = _comment_thread(client, id)
     seen = int(entry.get("comments") or 0)
     state_change = f"state {entry['state']} -> {state}" if entry.get("state") and state != entry["state"] else ""
     lines = []
@@ -897,34 +968,49 @@ def _status_entry(home: pathlib.Path, client: AdoClient, entry: dict, item: dict
     for comment in thread[seen:]:
         author = (comment.get("createdBy") or {}).get("displayName", "someone")
         lines.append(f"  {author}: {_first_line(comment.get('text') or '')}")
-    upsert_entry(home, {**entry, "state": state, "comments": found.get("totalCount", len(thread)),
+    upsert_entry(home, {**{k: entry[k] for k in ("org", "project", "id")}, "state": state, "comments": total,
                         "assigned": "yes" if assignee else "no", "checked": _today()})
     if not state_change and not lines:
         return [f"#{id} no change"]
-    return [f"#{id} {fields.get('System.Title', '')}: {state_change}".rstrip()] + lines
+    title = f"#{id} {fields.get('System.Title', '')}"
+    return [f"{title}: {state_change}" if state_change else title] + lines
 
 
-def cmd_status(args) -> int:
-    home = bug_filer_home()
-    entries = read_ledger(home)
-    groups: dict[tuple[str, str], list[dict]] = {}
-    for e in entries:
-        groups.setdefault((e["org"], e["project"]), []).append(e)
-    pat = pat_from_env()
-    for (org, project), group in groups.items():
+def _status_group(home: pathlib.Path, org: str, project: str, group: list[dict], pat: str) -> bool:
+    ok = True
+    try:
         client = make_client(org, project, pat)
         categories = state_categories(client)
         tracked = [e for e in group
                    if not e.get("state") or state_category(e["state"], categories) not in CLOSED_CATEGORIES]
         items = {str(i["id"]): i for i in get_items(client, [int(e["id"]) for e in tracked])}
-        for e in tracked:
-            if e["id"] in items:
-                print("\n".join(_status_entry(home, client, e, items[e["id"]])))
-            else:
-                print(f"#{e['id']} not found in {org}/{project}")
+    except AdoError as e:
+        print(f"{org}/{project}: {e}", file=sys.stderr)
+        return False
+    for e in tracked:
+        if e["id"] not in items:
+            print(f"#{e['id']} not found in {org}/{project}")
+            continue
+        try:
+            print("\n".join(_status_entry(home, client, e, items[e["id"]])))
+        except AdoError as err:
+            print(f"#{e['id']} in {org}/{project}: {err}", file=sys.stderr)
+            ok = False
+    return ok
+
+
+def cmd_status(args) -> int:
+    home = bug_filer_home()
+    entries = read_ledger(home)
     if not entries:
         print("ledger is empty")
-    return 0
+        return 0
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for e in entries:
+        groups.setdefault((e["org"], e["project"]), []).append(e)
+    pat = pat_from_env()
+    results = [_status_group(home, org, project, group, pat) for (org, project), group in groups.items()]
+    return 0 if all(results) else 5
 
 
 def _add_target(p: argparse.ArgumentParser) -> None:

@@ -322,6 +322,95 @@ class LedgerTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             ado_bug.upsert_entry(home, entry(1), timeout=0.3, stale_after=60)
 
+    def test_waiter_that_saw_stale_lock_does_not_delete_a_fresh_one(self):
+        home = ado_bug.bug_filer_home()
+        lock = home / "filed.md.lock"
+        lock.write_text("stale")
+        hour_ago = datetime.datetime.now().timestamp() - 3600
+        os.utime(lock, (hour_ago, hour_ago))
+        real_stat = os.stat
+        swapped = []
+
+        def stat(path, *a, **k):
+            result = real_stat(path, *a, **k)
+            if pathlib.Path(path) == lock and not swapped:
+                swapped.append(True)
+                lock.unlink()
+                lock.write_text("owner-b")
+            return result
+
+        with mock.patch.object(ado_bug.os, "stat", stat):
+            with self.assertRaises(TimeoutError):
+                with ado_bug.ledger_lock(home, timeout=0.3, stale_after=60):
+                    pass
+        self.assertEqual(lock.read_text(), "owner-b")
+        self.assertEqual([p.name for p in home.iterdir() if p.name.endswith(".stale")], [])
+
+    def test_release_leaves_a_lock_another_owner_holds(self):
+        home = ado_bug.bug_filer_home()
+        lock = home / "filed.md.lock"
+        with ado_bug.ledger_lock(home):
+            lock.write_text("someone-else")
+        self.assertEqual(lock.read_text(), "someone-else")
+
+    def test_release_error_is_swallowed(self):
+        home = ado_bug.bug_filer_home()
+        with mock.patch.object(ado_bug.os, "remove", side_effect=PermissionError):
+            with ado_bug.ledger_lock(home):
+                pass
+
+    def test_permission_error_on_lock_create_is_retried(self):
+        home = ado_bug.bug_filer_home()
+        real_open = os.open
+        calls = []
+
+        def flaky_open(path, *a, **k):
+            if str(path).endswith(".lock") and len(calls) < 3:
+                calls.append(path)
+                raise PermissionError
+            return real_open(path, *a, **k)
+
+        with mock.patch.object(ado_bug.os, "open", flaky_open):
+            ado_bug.upsert_entry(home, entry(1), timeout=3)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(ado_bug.read_ledger(home)), 1)
+
+    def test_permission_error_on_replace_is_retried(self):
+        home = ado_bug.bug_filer_home()
+        real_replace = os.replace
+        calls = []
+
+        def flaky_replace(src, dst):
+            if str(dst).endswith("filed.md") and len(calls) < 2:
+                calls.append(dst)
+                raise PermissionError
+            return real_replace(src, dst)
+
+        with mock.patch.object(ado_bug.os, "replace", flaky_replace),                 mock.patch.object(ado_bug.time, "sleep"):
+            ado_bug.upsert_entry(home, entry(1))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(ado_bug.read_ledger(home)), 1)
+
+    def test_default_wait_outlasts_stale_after(self):
+        home = ado_bug.bug_filer_home()
+        (home / "filed.md.lock").write_text("")
+        waits = []
+        real_monotonic = ado_bug.time.monotonic
+        with mock.patch.object(ado_bug.time, "sleep", lambda s: waits.append(s)),                 mock.patch.object(ado_bug.time, "monotonic", lambda: real_monotonic() + len(waits) * 10):
+            with self.assertRaises(TimeoutError):
+                with ado_bug.ledger_lock(home, stale_after=100):
+                    pass
+        self.assertGreaterEqual(len(waits) * 10, 100)
+
+    def test_padded_header_and_separator_rows_are_not_entries(self):
+        home = ado_bug.bug_filer_home()
+        header = "|  org  | project | id | kind | area | pbi | filed | state | comments | assigned | checked | note |"
+        sep = "| --- | :---: | ---: | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        row = "| contoso | Widgets | 7 | filed | A | | 2026-12-07 | New | 0 | no | 2026-12-07 | |"
+        text = "\n".join(["# bug-filer ledger", "", header, sep, row]) + "\n"
+        (home / "filed.md").write_text(text, encoding="utf-8")
+        self.assertEqual([e["id"] for e in ado_bug.read_ledger(home)], ["7"])
+
     def test_write_failure_leaves_old_ledger(self):
         home = ado_bug.bug_filer_home()
         ado_bug.upsert_entry(home, entry(1))
@@ -975,7 +1064,90 @@ class StatusTests(AdoTestCase):
         self.assertTrue(any("/fabrikam/Gadgets/" in u for u in urls))
 
 
+class StatusRobustnessTests(AdoTestCase):
+    def test_status_does_not_revert_a_concurrent_update(self):
+        ado_bug.upsert_entry(self.home, entry(501, state="New", comments="0"))
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(501, state="Committed")]})
+        self.fake.on("GET", r"/comments\?", comments())
+        real = self.fake
+
+        def racing(req, timeout=None):
+            if "/comments?" in req.full_url:
+                ado_bug.upsert_entry(self.home, entry(501, kind="commented", note="added later"))
+            return real(req, timeout=timeout)
+
+        with mock.patch.object(ado_bug, "_OPENER", racing):
+            code, _, _ = self.run_main("status")
+        self.assertEqual(code, 0)
+        row = ado_bug.read_ledger(self.home)[0]
+        self.assertEqual((row["kind"], row["note"], row["state"]), ("commented", "added later", "Committed"))
+
+    def test_unreachable_project_does_not_stop_later_groups(self):
+        ado_bug.upsert_entry(self.home, entry(501))
+        ado_bug.upsert_entry(self.home, entry(601, org="fabrikam", project="Gadgets"))
+        self.fake.on("GET", r"/contoso/Widgets/_apis/wit/workitemtypes/Bug/states", {"message": "denied"}, status=403)
+        self.fake.on("GET", r"/fabrikam/Gadgets/_apis/wit/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/fabrikam/Gadgets/_apis/wit/workitems\?", {"value": [item(601)]})
+        self.fake.on("GET", r"/comments\?", comments())
+        code, out, err = self.run_main("status")
+        self.assertEqual(code, 5)
+        self.assertIn("contoso/Widgets", err)
+        self.assertIn("#601 no change", out)
+
+    def test_comment_read_failure_does_not_stop_other_bugs(self):
+        ado_bug.upsert_entry(self.home, entry(501))
+        ado_bug.upsert_entry(self.home, entry(502))
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(501), item(502)]})
+        self.fake.on("GET", r"/workItems/501/comments\?", {"message": "boom"}, status=500)
+        self.fake.on("GET", r"/workItems/502/comments\?", comments())
+        code, out, err = self.run_main("status")
+        self.assertEqual(code, 5)
+        self.assertIn("#501", err)
+        self.assertIn("#502 no change", out)
+
+    def test_comments_past_one_page_are_reported(self):
+        ado_bug.upsert_entry(self.home, entry(501, comments="1"))
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(501)]})
+        first = comments(("Ann Lee", "one"), ("Ann Lee", "two"))
+        first["totalCount"] = 3
+        first["continuationToken"] = "tok1"
+        self.fake.on("GET", r"/comments\?", first)
+        self.fake.on("GET", r"continuationToken=tok1", {"totalCount": 3, "comments": [
+            {"id": 3, "text": "<p>three</p>", "createdBy": {"displayName": "Bo Kim"}}]})
+        code, out, _ = self.run_main("status")
+        self.assertEqual(code, 0)
+        self.assertIn("Ann Lee: two", out)
+        self.assertIn("Bo Kim: three", out)
+        self.assertNotIn("Ann Lee: one", out)
+        self.assertEqual(ado_bug.read_ledger(self.home)[0]["comments"], "3")
+
+    def test_empty_ledger_needs_no_pat(self):
+        with mock.patch.dict(os.environ, {"AZURE_DEVOPS_EXT_PAT": ""}):
+            code, out, _ = self.run_main("status")
+        self.assertEqual((code, out.strip()), (0, "ledger is empty"))
+
+    def test_header_has_no_dangling_colon_without_state_change(self):
+        ado_bug.upsert_entry(self.home, entry(501, state="New", comments="0"))
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(501)]})
+        self.fake.on("GET", r"/comments\?", comments(("Ann Lee", "hello")))
+        _, out, _ = self.run_main("status")
+        self.assertEqual(out.splitlines()[0], "#501 LedgerClient: retries 409")
+
+
 class ReadCommandTests(AdoTestCase):
+    def test_omitted_work_items_are_reported_on_stderr(self):
+        self.write_config()
+        self.fake.on("POST", r"/wit/wiql", {"workItems": [{"id": 1}, {"id": 2}, {"id": 3}]})
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(1), None, None]})
+        code, out, err = self.run_main("recent", *ORG, "--area", "Widgets\\Payments")
+        self.assertEqual(code, 0)
+        self.assertEqual([r["id"] for r in json.loads(out)], [1])
+        self.assertIn("2 work items could not be read and were left out", err)
+
     def test_recent_query_and_exclusions(self):
         self.write_config()
         self.fake.on("POST", r"/wit/wiql", {"workItems": [{"id": 1}, {"id": 2}, {"id": 3}]})
