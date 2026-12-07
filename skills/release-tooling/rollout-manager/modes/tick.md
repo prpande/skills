@@ -10,7 +10,8 @@ A run by hand without `--owner`:
 Take one rollout at a time, in this order:
 
 Every `--now <ms>` below is the current epoch in milliseconds. Get it with
-`python -c "import time; print(int(time.time() * 1000))"`.
+`python -c "import time; print(int(time.time() * 1000))"`. A value ahead of
+the clock is refused.
 
 ## 1. Heartbeat
 
@@ -48,7 +49,9 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
         own four-week history.
       - If your verdict differs from the script's, it needs a written reason.
    5. Write `checks/<window-end epoch ms>.md` per `references/reporting.md`.
-   6. Run `rollout_state.py record-check --start <s> --end <e> --verdict <script verdict> --report <path>`.
+   6. Run `rollout_state.py record-check --start <s> --end <e> --verdict <script verdict> --report <path>`
+      with the window's own `start` and `end`; a span longer than one cadence
+      window or across a flip is refused.
       Add `--session-verdict <v> --reason "<why>"` only when your verdict
       differs. A script `trip` or `hard` opens a trip either way, so the
       next step waits for the user's go.

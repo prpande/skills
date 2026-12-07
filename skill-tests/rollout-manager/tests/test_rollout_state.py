@@ -87,9 +87,9 @@ class InitApproveCalibrateTests(Base):
         self.run_cmd("init")
         self.assertEqual(self.run_cmd("calibrate", "--quote", "ok", "--check-end", str(T + H))[0], 1)
         self.run_cmd("approve", "--quote", "go")
-        self.run_cmd("record-check", "--start", str(T - H), "--end", str(T + H), "--verdict", "clean",
+        self.run_cmd("record-check", "--start", str(T - H), "--end", str(T), "--verdict", "clean",
                      "--report", "checks/a.md", now=T + H)
-        self.assertEqual(self.run_cmd("calibrate", "--quote", "ok", "--check-end", str(T + H))[0], 1)
+        self.assertEqual(self.run_cmd("calibrate", "--quote", "ok", "--check-end", str(T))[0], 1)
         self.run_cmd("record-check", "--start", str(T + H), "--end", str(T + 2 * H), "--verdict", "clean",
                      "--report", "checks/b.md", now=T + 2 * H)
         config = rm_common.read_json(self.folder / "config.json")
@@ -239,6 +239,24 @@ class RecordCheckTests(Base):
             self.assertEqual((check[0], uncovered[0]), (1, 1))
         self.assertEqual(self.state(), before)
 
+    def test_record_refuses_merged_or_cross_flip_span_and_allows_exact_recheck(self):
+        flip = T + H
+        self.put_state(steps=[{"from": None, "to": 10, "version": 5, "at": T - DAY, "how": "go", "quote": "q"},
+                              {"from": 10, "to": 50, "version": 6, "at": flip, "how": "go", "quote": "q"}])
+        before = self.state()
+        for start, end in ((T - 4 * H, T - H), (T - 2 * H, T + 2 * H), (T + H, T + 8 * H)):
+            code, _ = self.run_cmd("record-check", "--start", str(start), "--end", str(end), "--verdict", "clean",
+                                   "--report", "r.md", now=T + 12 * H)
+            self.assertEqual(code, 1, (start, end))
+        self.assertEqual(self.state()["checks"], before["checks"])
+        for start, end in ((T - H, flip), (flip, flip + 6 * H)):
+            code, _ = self.run_cmd("record-check", "--start", str(start), "--end", str(end), "--verdict", "clean",
+                                   "--report", "r.md", now=T + 12 * H)
+            self.assertEqual(code, 0, (start, end))
+        code, _ = self.run_cmd("record-check", "--start", str(T - H), "--end", str(flip), "--verdict", "clean",
+                               "--report", "again.md", now=T + 12 * H)
+        self.assertEqual(code, 0)
+
     def test_session_downgrade_recorded_with_reason(self):
         code, _ = self.run_cmd("record-check", "--start", str(T), "--end", str(T + H), "--report", "r.md",
                                "--verdict", "trip", "--session-verdict", "clean",
@@ -323,7 +341,7 @@ class LeaseTests(Base):
 
     def claim(self, owner, now, *extra):
         return self.run_cmd("lease", "claim", "--owner-name", f"[S]{owner}", "--owner-id", owner,
-                            "--now", str(now), *extra)[0]
+                            "--now", str(now), *extra, now=now)[0]
 
     def test_lease_claim_fresh_stale_same_owner(self):
         self.assertEqual(self.claim("a", T), 0)
@@ -335,14 +353,23 @@ class LeaseTests(Base):
         self.assertEqual(self.state()["lease"]["owner_id"], "b")
         self.assertEqual(rollout_state.lease_age_ms(self.state(), T + 7 * H), H)
 
+    def test_lease_refuses_now_ahead_of_clock(self):
+        self.claim("a", T)
+        before = self.state()
+        for action in ("claim", "refresh", "release"):
+            code, _ = self.run_cmd("lease", action, "--owner-name", "x", "--owner-id", "a",
+                                   "--now", str(T + DAY), now=T + H)
+            self.assertEqual(code, 1, action)
+        self.assertEqual(self.state(), before)
+
     def test_refresh_and_release_need_owner(self):
         self.claim("a", T)
         self.assertEqual(self.run_cmd("lease", "refresh", "--owner-name", "x", "--owner-id", "b",
-                                      "--now", str(T + H))[0], 1)
+                                      "--now", str(T + H), now=T + H)[0], 1)
         self.assertEqual(self.run_cmd("lease", "refresh", "--owner-name", "x", "--owner-id", "a",
-                                      "--now", str(T + H))[0], 0)
+                                      "--now", str(T + H), now=T + H)[0], 0)
         self.assertEqual(self.run_cmd("lease", "release", "--owner-name", "x", "--owner-id", "a",
-                                      "--now", str(T + H))[0], 0)
+                                      "--now", str(T + H), now=T + H)[0], 0)
         self.assertIsNone(self.state()["lease"])
         self.assertIsNone(rollout_state.lease_age_ms(self.state(), T))
 

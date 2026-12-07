@@ -3,13 +3,15 @@
 Usage:
   ld_step.py step --folder <dir> --to <pct> --expect-version <v> --comment <text>
                   --how auto|go|off [--quote <text>] [--owner-id <id>] [--environment <env>]
-  ld_step.py init --folder <dir> --quote <text> [--environment <env>]
+  ld_step.py init --folder <dir> --quote <text> [--owner-id <id>] [--environment <env>]
 --environment must be listed in config flag.test_environments; a step there needs --how go.
-An auto or go step on the config's environment needs --owner-id equal to state.json's lease owner.
+An auto or go step, and init, on the config's environment needs --owner-id equal to state.json's
+lease owner; the lease is checked again under the state lock around each write.
 Exit 0 done, 1 refused (nothing written), 2 the flag may have changed and something is wrong
 (assert failed, state not saved, or unknown), 64 config or usage error, 66 ldcli unavailable.
 """
 import argparse
+import contextlib
 import json
 import subprocess
 import sys
@@ -96,20 +98,40 @@ class _Session:
         except (rm_common.CliError, rm_common.Unavailable, rm_common.UsageError) as error:
             raise Uncertain(f"{what} and the re-read failed ({error})") from None
 
-    def write(self, before_flag, before, instructions, comment):
-        """Send one patch; return the re-read (flag, state), or raise Refused when nothing was written."""
-        self.snapshot(before_flag, before["version"])
-        body = {"environmentKey": self.env, "comment": comment, "instructions": instructions}
+    @contextlib.contextmanager
+    def lease_held(self, owner_id):
+        """Hold the state lock while the lease is re-read from disk and still names owner_id."""
         try:
-            rm_common.run_json([self.ldcli, "flags", "update", "--project", self.flag_cfg["project"],
-                                "--flag", self.flag_cfg["key"], "--semantic-patch",
-                                "--data", json.dumps(body), "-o", "json"], run=self.run)
-        except (rm_common.CliError, rm_common.Unavailable) as error:
-            after_flag, after = self.reread(f"ldcli update failed ({error})")
-            if after["version"] == before["version"]:
-                raise Refused(f"ldcli update failed and the flag is unchanged: {error}") from None
-            return after_flag, after
-        return self.reread("the update was sent")
+            lock = rm_common.state_lock(self.paths["state"])
+            lock.__enter__()
+        except rm_common.Locked as error:
+            raise Refused(str(error)) from None
+        try:
+            lease = rm_common.load_doc(self.paths["state"], "state").get("lease")
+            if not lease or lease["owner_id"] != owner_id:
+                raise Refused("this session does not hold the rollout's lease")
+            yield
+        finally:
+            lock.__exit__(None, None, None)
+
+    def write(self, before_flag, before, instructions, comment, *, lease_owner_id=None, needs_lease=False):
+        """Send one patch; return the re-read (flag, state), or raise Refused when nothing was written."""
+        with self.lease_held(lease_owner_id) if needs_lease and not self.override else contextlib.nullcontext():
+            try:
+                self.snapshot(before_flag, before["version"])
+            except OSError as error:
+                raise Refused(f"the flag snapshot could not be saved ({error})") from None
+            body = {"environmentKey": self.env, "comment": comment, "instructions": instructions}
+            try:
+                rm_common.run_json([self.ldcli, "flags", "update", "--project", self.flag_cfg["project"],
+                                    "--flag", self.flag_cfg["key"], "--semantic-patch",
+                                    "--data", json.dumps(body), "-o", "json"], run=self.run)
+            except (rm_common.CliError, rm_common.Unavailable) as error:
+                after_flag, after = self.reread(f"ldcli update failed ({error})")
+                if after["version"] == before["version"]:
+                    raise Refused(f"ldcli update failed and the flag is unchanged: {error}") from None
+                return after_flag, after
+            return self.reread("the update was sent")
 
     def save(self, version, weights, step):
         """Record the verified write; return a problem line when the state file could not be saved."""
@@ -183,7 +205,8 @@ def step(folder, to_pct, *, expect_version, comment, how, quote=None, env_overri
             after = before
         else:
             instructions = build_instruction(before, s.flag_cfg, to_pct)
-            _, after = s.write(before_flag, before, instructions, comment)
+            _, after = s.write(before_flag, before, instructions, comment,
+                               lease_owner_id=owner_id, needs_lease=how != "off")
     except Refused as error:
         return 1, {"result": "refused", "reason": str(error)}
     except Uncertain as error:
@@ -261,10 +284,14 @@ def _next_init_op(s, norm):
     return None
 
 
-def init(folder, *, quote, env_override=None, run=subprocess.run, ldcli="ldcli", clock=rm_common.now_ms):
+def init(folder, *, quote, env_override=None, owner_id=None, run=subprocess.run, ldcli="ldcli",
+         clock=rm_common.now_ms):
     if not (quote or "").strip():
         return 1, {"result": "refused", "reason": "init needs the user's go, quoted"}
     s = _Session(folder, env_override, run, ldcli)
+    lease = s.state.get("lease")
+    if not s.override and (not lease or lease["owner_id"] != owner_id):
+        return 1, {"result": "refused", "reason": "this session does not hold the rollout's lease", "done": []}
     label_rule = bool(s.flag_cfg.get("rule_label"))
     done = []
     flag, norm = s.read()
@@ -286,7 +313,8 @@ def init(folder, *, quote, env_override=None, run=subprocess.run, ldcli="ldcli",
     while (op := _next_init_op(s, norm)) is not None:
         label, instructions, allowed, took_effect = op
         try:
-            after_flag, after = s.write(flag, norm, instructions, f"rollout-manager step 0: {label}")
+            after_flag, after = s.write(flag, norm, instructions, f"rollout-manager step 0: {label}",
+                                        lease_owner_id=owner_id, needs_lease=True)
         except Refused as error:
             if done:
                 return 2, {"result": "unknown", "done": done,
@@ -329,6 +357,7 @@ def main(argv=None, *, run=subprocess.run, which=None, clock=rm_common.now_ms):
     p_init = sub.add_parser("init")
     p_init.add_argument("--folder", required=True)
     p_init.add_argument("--quote", required=True)
+    p_init.add_argument("--owner-id")
     p_init.add_argument("--environment")
     args = parser.parse_args(argv)
     try:
@@ -339,7 +368,7 @@ def main(argv=None, *, run=subprocess.run, which=None, clock=rm_common.now_ms):
                                 env_override=args.environment, owner_id=args.owner_id, run=run, ldcli=ldcli, clock=clock)
         else:
             code, result = init(args.folder, quote=args.quote, env_override=args.environment,
-                                run=run, ldcli=ldcli, clock=clock)
+                                owner_id=args.owner_id, run=run, ldcli=ldcli, clock=clock)
     except rm_common.CliError as error:
         print(f"ldcli failed: {error}", file=sys.stderr)
         return 66

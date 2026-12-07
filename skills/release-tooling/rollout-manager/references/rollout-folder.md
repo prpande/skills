@@ -86,9 +86,9 @@ All take `--folder <dir>`.
 | `approve --quote "<user's words>"` | record approval and hashes; register for the watchdog |
 | `calibrate --quote ... --check-end <ms>` | accept the calibration check; it must start after approval |
 | `windows --now <ms>` | due windows from `last_end` as `[start, end, step]`, closed at every flip; records windows past retention as uncovered |
-| `record-check --start --end --verdict --report [--session-verdict --reason]` | record a check; a script trip or hard opens a trip, whatever the session verdict |
+| `record-check --start --end --verdict --report [--session-verdict --reason]` | record a check; the span must fit one cadence window and not cross a flip, so record one check per due window; a script trip or hard opens a trip, whatever the session verdict |
 | `record-uncovered --start --end --why` | a window that could not be checked |
 | `adopt-baseline --version --new <thousandths> --at <ms> [--quote]` | take over a live flag's state |
 | `open-trip --kind --summary` / `resolve-trip --id --resolution` | trips outside checks (e.g. an outside flag change) |
-| `lease claim\|refresh\|release --owner-name --owner-id --now [--go-quote]` | one session per rollout |
+| `lease claim\|refresh\|release --owner-name --owner-id --now [--go-quote]` | one session per rollout; `--now` ahead of the clock is refused |
 | `finish --quote` | done; release the lease; unregister |

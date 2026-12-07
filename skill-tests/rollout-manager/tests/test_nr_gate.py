@@ -227,6 +227,29 @@ class HardTests(unittest.TestCase):
         with self.assertRaises(rm_common.UsageError):
             evaluate(self.gate(), rows)
 
+    def test_facet_extra_missing_value_alias_is_usage_error(self):
+        gate = {"name": "share", "role": "extra", "rule": "max_share", "threshold": 0.5, "account": "main",
+                "source": {"kind": "facet",
+                           "query": "SELECT filter(count(*), WHERE bad) AS mismatches, count(*) AS n FROM T "
+                                    "FACET site LIMIT 50 SINCE {since} UNTIL {until}"}}
+        with self.assertRaises(rm_common.UsageError):
+            evaluate(gate, lambda q, s, u: [{"facet": "s1", "mismatches": 80, "n": 100}])
+
+    def test_denominator_unavailable_keeps_site_based_hard(self):
+        nr = fakes.FakeNr(self.rows({"s1": 1, "s2": 1}))
+        nr.fail_on = "WHERE flag"
+        result = nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn_from(nr))
+        self.assertTrue(result["hard"])
+        self.assertEqual(result["result"], "fail")
+        self.assertIsNone(result["n"])
+        self.assertIn("unknown", result["detail"])
+
+    def test_denominator_unavailable_without_hard_is_unavailable(self):
+        nr = fakes.FakeNr(self.rows({"s1": 1}))
+        nr.fail_on = "WHERE flag"
+        with self.assertRaises(rm_common.Unavailable):
+            nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn_from(nr))
+
     def exclusion_cfg(self):
         return config(exclusions=[{"where": "a = 1", "reason": "r", "evidence": "e"}])
 
@@ -331,6 +354,36 @@ class VerdictAndMainTests(unittest.TestCase):
         code, out = self.run_main(config(gates=[errors, later]), nr)
         self.assertEqual(code, 2)
         self.assertEqual(json.loads(out)["verdict"], "hard")
+
+    def hard_errors_gate_rows(self):
+        return lambda q, s, u: ([{"facet": "s1", "value": 1}, {"facet": "s2", "value": 1}]
+                                if "status = 500" in q else [{"value": 1000}])
+
+    def test_hard_gate_wins_over_later_rejected_query(self):
+        later = dict(self.two_gates()["gates"][0], name="late",
+                     source={"kind": "aggregate", "query": "SELECT count(*) AS value FROM T"})
+        nr = fakes.FakeNr(self.hard_errors_gate_rows())
+        code, out = self.run_main(config(gates=[HardTests().gate(), later]), nr)
+        self.assertEqual(code, 2)
+        payload = json.loads(out)
+        self.assertEqual(payload["verdict"], "hard")
+        self.assertEqual(len(payload["config_errors"]), 1)
+        self.assertIn("SINCE", payload["config_errors"][0])
+
+    def test_hard_gate_wins_over_earlier_rejected_query(self):
+        earlier = dict(self.two_gates()["gates"][0], name="early",
+                       source={"kind": "aggregate", "query": "SELECT count(*) AS value FROM T"})
+        nr = fakes.FakeNr(self.hard_errors_gate_rows())
+        code, out = self.run_main(config(gates=[earlier, HardTests().gate()]), nr)
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out)["verdict"], "hard")
+
+    def test_rejected_query_without_hard_still_exits_64(self):
+        bad = dict(self.two_gates()["gates"][0], source={"kind": "aggregate", "query": "SELECT count(*) AS value FROM T"})
+        nr = fakes.FakeNr(lambda q, s, u: [{"value": 1, "n": 10}])
+        code, out = self.run_main(config(gates=[bad]), nr)
+        self.assertEqual(code, 64)
+        self.assertEqual(out, "")
 
     def test_rejected_query_is_usage_error_not_unavailable(self):
         def bad(argv, **kwargs):

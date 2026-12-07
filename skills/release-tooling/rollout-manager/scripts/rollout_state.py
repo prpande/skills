@@ -204,8 +204,16 @@ def cmd_windows(paths, state, args, now, env):
             "next_step_window": next_step_window(config, args.now)}
 
 
+def _need_one_window(state, config, args):
+    if any(args.start < f < args.end for f in (s["at"] for s in state.get("steps", []))):
+        raise Refused("--start and --end span a step flip; record one check per step")
+    if args.end - args.start > rm_common.cadence_ms(config, step_at(state, args.start)):
+        raise Refused("the span is longer than one cadence window; record one check per window")
+
+
 def cmd_record_check(paths, state, args, now, env):
     _need_span(args, now)
+    _need_one_window(state, rm_common.load_doc(paths["config"], "config"), args)
     for verdict in filter(None, (args.verdict, args.session_verdict)):
         if verdict not in VERDICTS:
             raise rm_common.UsageError(f"verdict {verdict!r} is not one of {VERDICTS}")
@@ -268,6 +276,8 @@ def cmd_resolve_trip(paths, state, args, now, env):
 
 
 def cmd_lease(paths, state, args, now, env):
+    if args.now > now:
+        raise Refused("--now is ahead of the clock")
     lease = state.get("lease")
     mine = lease is not None and lease["owner_id"] == args.owner_id
     if args.action == "claim":

@@ -111,8 +111,8 @@ If the user strikes the grant, set `"flag_off_grant": false` before running
    `ld_step.py init --folder <folder> --quote "<approval quote>" --environment <test-env>`,
    where `<test-env>` is the key listed in `flag.test_environments` and
    shown in the approved plan. Exit 0 is required.
-2. **Production:** `ld_step.py init --folder <folder> --quote "<approval quote>"`.
-   If someone has ramped the flag since section 1, `init` refuses: the flag
+2. **Production:** `ld_step.py init --folder <folder> --quote "<approval quote>" --owner-id <owner-id>`.
+   `init` refuses unless `<owner-id>` holds the lease. If someone has ramped the flag since section 1, `init` refuses: the flag
    is on and already serves the new path. Switch to `modes/adopt.md`.
 3. **Served values:** `ld_served.py --config <folder>/config.json`. Internal
    contexts must get the new path.

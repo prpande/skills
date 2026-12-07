@@ -26,7 +26,8 @@ it exits 1.
      --comment "<from>% -> <to>% (<auto: policy clean | go: \"<quote>\"> <date>)" --how auto|go [--quote "<quote>"] --owner-id <owner-id>
    ```
    `ld_step.py` enforces the authority itself:
-   - it refuses unless `--owner-id` is the `owner_id` of the lease in `state.json`;
+   - it refuses unless `--owner-id` is the `owner_id` of the lease in `state.json`,
+     checked again under the state lock just before the write;
    - `auto` re-runs `policy.py` and goes only to its `next`;
    - `go` needs `--quote`, and a step to the percentage already live sends no write and
      records no step, so the dwell timer, trips and checks are untouched;

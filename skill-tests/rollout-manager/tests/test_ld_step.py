@@ -380,6 +380,31 @@ class AuthorityTests(StepBase):
         self.assertIn("lease", result["reason"])
         self.assertEqual(ld.updates, [])
 
+    def test_step_refuses_when_the_lease_moves_during_the_read(self):
+        folder = self.folder(state=self.state_at(10))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10))
+        run = transfer_lease_on_first_get(ld, folder / "state.json")
+        code, result = ld_step.step(folder, 25, expect_version=5, how="go", quote="go", comment="c",
+                                    owner_id=OWNER, run=run, ldcli="ldcli", clock=clock)
+        self.assertEqual(code, 1, result)
+        self.assertIn("lease", result["reason"])
+        self.assertEqual(ld.updates, [])
+
+    def test_snapshot_failure_before_a_step_is_refused(self):
+        folder = self.folder(state=self.state_at(10))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=10))
+        real = rm_common.write_json_atomic
+
+        def failing(path, obj, **kw):
+            if pathlib.Path(path).parent.name == "ld-snapshots":
+                raise OSError("disk full")
+            return real(path, obj, **kw)
+
+        with mock.patch.object(rm_common, "write_json_atomic", failing):
+            code, result = self.step(folder, ld, 25)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(ld.updates, [])
+
     def test_off_needs_no_lease(self):
         state = self.state_at(10)
         state["lease"] = None
@@ -422,6 +447,21 @@ class AuthorityTests(StepBase):
         code, result = self.step(folder, ld, 0, how="off", comment="flag-off")
         self.assertEqual(code, 0, result)
         self.assertEqual(ld.updates[0]["instructions"][0]["rolloutWeights"], {"v-true": 0, "v-false": 100000})
+
+
+def transfer_lease_on_first_get(ld, state_path):
+    """Wrap the fake CLI so the lease moves to another session while the flag is being read."""
+    moved = []
+
+    def run(argv, **kwargs):
+        result = ld(argv, **kwargs)
+        if argv[1:3] == ["flags", "get"] and not moved:
+            moved.append(True)
+            state = rm_common.read_json(state_path)
+            state["lease"]["owner_id"] = "other-session"
+            rm_common.write_json_atomic(state_path, state)
+        return result
+    return run
 
 
 def second_get_fails(ld, update_fails):
@@ -534,15 +574,26 @@ class WriteFailureTests(StepBase):
         self.assertEqual(state["steps"][-1]["to"], 25)
 
 
+def init_folder(root, config=None):
+    state = fakes.empty_state()
+    state["lease"] = {"owner_name": "session", "owner_id": OWNER, "heartbeat_at": T - 1}
+    return fakes.make_folder(root, config=config, state=state)
+
+
+def init_call(folder, **kw):
+    kw.setdefault("owner_id", OWNER)
+    return ld_step.init(folder, **kw)
+
+
 class InitTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.folder = fakes.make_folder(pathlib.Path(self.tmp.name) / "r")
+        self.folder = init_folder(pathlib.Path(self.tmp.name) / "r")
 
     def test_init_order_and_skip(self):
         ld = fakes.FakeLd(fakes.flag_json(on=False, fixed=0))
-        code, result = ld_step.init(self.folder, quote="go init", run=ld, ldcli="ldcli", clock=clock)
+        code, result = init_call(self.folder, quote="go init", run=ld, ldcli="ldcli", clock=clock)
         self.assertEqual(code, 0, result)
         kinds = [u["instructions"][0]["kind"] for u in ld.updates]
         self.assertEqual(kinds, ["updateFallthroughVariationOrRollout", "addTargets", "turnFlagOn"])
@@ -558,22 +609,22 @@ class InitTests(unittest.TestCase):
                                            "how": "init", "quote": "go init"}])
 
         ld = fakes.FakeLd(fakes.flag_json(on=True, fallthrough_pct=0))
-        folder = fakes.make_folder(pathlib.Path(self.tmp.name) / "r2")
-        code, _ = ld_step.init(folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
+        folder = init_folder(pathlib.Path(self.tmp.name) / "r2")
+        code, _ = init_call(folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
         self.assertEqual(code, 0)
         self.assertEqual([u["instructions"][0]["kind"] for u in ld.updates], ["addTargets"])
 
     def test_init_stops_when_an_op_changes_more_than_itself(self):
         ld = fakes.FakeLd(fakes.flag_json(on=False, fixed=0, rules=[fakes.rule("r-and", pct=0)]))
         ld.mutate_other = lambda env: env["rules"][0].update(rollout=fakes.rollout(60))
-        code, result = ld_step.init(self.folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
+        code, result = init_call(self.folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
         self.assertEqual(code, 2)
         self.assertEqual(len(ld.updates), 1)
         self.assertIsNone(rm_common.read_json(self.folder / "state.json")["flag_version"])
 
     def test_init_refuses_rollout_in_flight(self):
         ld = fakes.FakeLd(fakes.flag_json(on=True, fallthrough_pct=10))
-        code, result = ld_step.init(self.folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
+        code, result = init_call(self.folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
         self.assertEqual(code, 1)
         self.assertIn("adopt", result["reason"])
         self.assertEqual(ld.updates, [])
@@ -581,9 +632,9 @@ class InitTests(unittest.TestCase):
     def test_init_refuses_when_the_fallthrough_serves_the_new_path(self):
         config = fakes.example_config()
         config["flag"]["moving_part"] = {"rule_id": "r-ios"}
-        folder = fakes.make_folder(pathlib.Path(self.tmp.name) / "rule", config=config)
+        folder = init_folder(pathlib.Path(self.tmp.name) / "rule", config=config)
         ld = fakes.FakeLd(fakes.flag_json(on=False, fallthrough_pct=100, rules=[fakes.rule("r-ios", pct=0)]))
-        code, result = ld_step.init(folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
+        code, result = init_call(folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
         self.assertEqual(code, 1)
         self.assertIn("fallthrough", result["reason"])
         self.assertEqual(ld.updates, [])
@@ -591,7 +642,7 @@ class InitTests(unittest.TestCase):
     def test_init_refuses_an_individual_target_on_the_new_path(self):
         target = {"variation": 0, "values": ["i-1", "c-9"], "contextKind": "user"}
         ld = fakes.FakeLd(fakes.flag_json(on=False, fixed=0, targets=[target]))
-        code, result = ld_step.init(self.folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
+        code, result = init_call(self.folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
         self.assertEqual(code, 1, result)
         self.assertIn("c-9", result["reason"])
         self.assertEqual(ld.updates, [])
@@ -599,17 +650,17 @@ class InitTests(unittest.TestCase):
     def test_init_accepts_internal_targets_already_on_the_new_path(self):
         target = {"variation": 0, "values": ["i-1"], "contextKind": "user"}
         ld = fakes.FakeLd(fakes.flag_json(on=False, fallthrough_pct=0, targets=[target]))
-        code, result = ld_step.init(self.folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
+        code, result = init_call(self.folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
         self.assertEqual(code, 0, result)
         self.assertEqual([u["instructions"][0]["kind"] for u in ld.updates], ["turnFlagOn"])
 
     def test_init_moving_rule_gone_after_a_write_exits_2(self):
         config = fakes.example_config()
         config["flag"]["moving_part"] = {"rule_id": "r-ios"}
-        folder = fakes.make_folder(pathlib.Path(self.tmp.name) / "gone", config=config)
+        folder = init_folder(pathlib.Path(self.tmp.name) / "gone", config=config)
         ld = fakes.FakeLd(fakes.flag_json(on=False, fallthrough_pct=0, rules=[fakes.rule("r-ios", pct=10)]))
         ld.mutate_other = lambda env: env["rules"].clear()
-        code, result = ld_step.init(folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
+        code, result = init_call(folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
         self.assertEqual(code, 2, result)
         self.assertEqual(result["result"], "unknown")
 
@@ -621,16 +672,16 @@ class InitTests(unittest.TestCase):
                 return fakes.done('{"message": "rejected"}', 1)
             return ld(argv, **kwargs)
 
-        code, result = ld_step.init(self.folder, quote="go", run=rejecting, ldcli="ldcli", clock=clock)
+        code, result = init_call(self.folder, quote="go", run=rejecting, ldcli="ldcli", clock=clock)
         self.assertEqual(code, 2, result)
         self.assertEqual(result["done"], ["moving part to 0%"])
         self.assertIsNone(rm_common.read_json(self.folder / "state.json")["flag_version"])
 
     def test_init_in_test_environment_resets_a_flag_serving_the_new_path(self):
-        folder = fakes.make_folder(pathlib.Path(self.tmp.name) / "test-env", config=test_env_config())
+        folder = init_folder(pathlib.Path(self.tmp.name) / "test-env", config=test_env_config())
         before = (folder / "state.json").read_bytes()
         ld = fakes.FakeLd(fakes.flag_json(env="test", on=True, fixed=0))
-        code, result = ld_step.init(folder, quote="go", env_override="test", run=ld, ldcli="ldcli", clock=clock)
+        code, result = init_call(folder, quote="go", env_override="test", run=ld, ldcli="ldcli", clock=clock)
         self.assertEqual(code, 0, result)
         self.assertEqual([u["instructions"][0]["kind"] for u in ld.updates],
                          ["updateFallthroughVariationOrRollout", "addTargets"])
@@ -638,19 +689,55 @@ class InitTests(unittest.TestCase):
 
     def test_init_requires_quote(self):
         ld = fakes.FakeLd(fakes.flag_json(on=False, fixed=0))
-        code, _ = ld_step.init(self.folder, quote="", run=ld, ldcli="ldcli", clock=clock)
+        code, _ = init_call(self.folder, quote="", run=ld, ldcli="ldcli", clock=clock)
         self.assertEqual(code, 1)
         self.assertEqual(ld.calls, [])
+
+    def test_init_refuses_without_the_lease_owner(self):
+        before = (self.folder / "state.json").read_bytes()
+        for owner in (None, "other-session"):
+            with self.subTest(owner=owner):
+                ld = fakes.FakeLd(fakes.flag_json(on=False, fixed=0))
+                code, result = init_call(self.folder, quote="go", owner_id=owner, run=ld, ldcli="ldcli", clock=clock)
+                self.assertEqual(code, 1, result)
+                self.assertIn("lease", result["reason"])
+                self.assertEqual(ld.updates, [])
+        self.assertEqual((self.folder / "state.json").read_bytes(), before)
+
+    def test_init_refuses_when_the_lease_moves_during_the_read(self):
+        ld = fakes.FakeLd(fakes.flag_json(on=False, fixed=0))
+        run = transfer_lease_on_first_get(ld, self.folder / "state.json")
+        code, result = init_call(self.folder, quote="go", run=run, ldcli="ldcli", clock=clock)
+        self.assertEqual(code, 1, result)
+        self.assertEqual(ld.updates, [])
+
+    def test_init_snapshot_failure_after_a_write_exits_2(self):
+        ld = fakes.FakeLd(fakes.flag_json(on=False, fixed=0))
+        real = rm_common.write_json_atomic
+        snapshots = []
+
+        def failing(path, obj, **kw):
+            if pathlib.Path(path).parent.name == "ld-snapshots":
+                snapshots.append(path)
+                if len(snapshots) == 2:
+                    raise OSError("disk full")
+            return real(path, obj, **kw)
+
+        with mock.patch.object(rm_common, "write_json_atomic", failing):
+            code, result = init_call(self.folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["done"], ["moving part to 0%"])
+        self.assertEqual(len(ld.updates), 1)
 
 
 class MainTests(unittest.TestCase):
     def test_main_init_runs_the_init_steps(self):
         with tempfile.TemporaryDirectory() as tmp:
-            folder = fakes.make_folder(pathlib.Path(tmp) / "r")
+            folder = init_folder(pathlib.Path(tmp) / "r")
             ld = fakes.FakeLd(fakes.flag_json(on=False, fixed=0))
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-                code = ld_step.main(["init", "--folder", str(folder), "--quote", "go init"],
+                code = ld_step.main(["init", "--folder", str(folder), "--quote", "go init", "--owner-id", OWNER],
                                     run=ld, which=lambda n: "ldcli", clock=clock)
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(out.getvalue())["result"], "verified")

@@ -25,6 +25,8 @@ parts and writes what it decided into the check report.
      could cause that never occur in ordinary traffic. Any count above
      the gate's `threshold` (0 by default) gives a trip. No flag-path rows
      in the interval (`n_source` empty or 0) gives `thin`, whatever `min_n` is.
+     Errors at 2+ sites give `hard` even when the `n_source` query is
+     unavailable; the total and rate are then reported as unknown.
 2. **Wrong-host backstop** (`role: wrong_host`). A host whose 503s or
    network errors are above half its flag-path calls, with n ≥ `min_n`,
    gives `hard`. A wrong host fails everything. With no failing host in
@@ -89,7 +91,7 @@ approves. Record every created id, then read each one back.
 | Kind | Query returns | Scored as |
 |---|---|---|
 | `aggregate` | one row `{value, n}`: alias your columns `AS value`, `AS n` | `value`, `n` |
-| `facet` | rows `{facet, <attr>, value, n}` | sum of `value`, sum of `n` |
+| `facet` | rows `{facet, <attr>, value, n}`; rows without `value` exit 64 | sum of `value`, sum of `n` |
 | `raw` | rows with `value_field` (and `sites_field`) | `stat` over values: `p50`, `p95`, `p99`, `mean`, `count` |
 
 - Set `"ranking": true` on a facet source when only the top rows matter.
@@ -120,6 +122,10 @@ approves. Record every created id, then read each one back.
 | `trip` | a gate failed; report "RULE TRIPPED"; the user decides | 1 |
 | `hard` | hard thresholds above; flag-off under the grant | 2 |
 | `thin` | too little data, a cap hit, or no gates; not clean, not a trip | 3 |
+
+A gate whose query is rejected exits 64 with no verdict, unless another gate
+already gave `hard`. Then the `hard` verdict is reported, the rejected gate
+counts as `thin`, and `config_errors` lists the rejection.
 
 The session can disagree with a script verdict only by recording a
 `--session-verdict` with a `--reason`. A script `trip` or `hard` opens a trip

@@ -135,6 +135,8 @@ def run_source(src, since, until, *, query_fn, sites=None, exclusions=""):
     if "{sites}" in template:
         raise rm_common.UsageError("{sites} is only allowed in raw sources")
     rows = query_fn(render(template, since, until, exclusions=exclusions))
+    if kind == "facet" and any("value" not in r for r in rows):
+        raise rm_common.UsageError(f"facet source rows need value (AS value): {template}")
     if kind == "aggregate":
         row = rows[0] if rows else {}
         return {"value": row.get("value"), "n": row.get("n"), "rows": rows, "capped": False}
@@ -185,11 +187,17 @@ def errors_check(gate, since, until, *, config, query_fn):
         raise rm_common.UsageError(f"gate {gate['name']}: exclusions are configured but the errors source query "
                                    "has no {exclusions} placeholder")
     counted = _errors_source(gate, src, since, until, query_fn, clause)
-    total = run_source(gate["n_source"], since, until, query_fn=query_fn)["value"] or 0
     count = counted["value"] or 0
     sites = sorted(str(r.get("facet")) for r in counted["rows"] if (r.get("value") or 0) > 0)
+    hard_by_sites = len(sites) >= hard_cfg["min_sites"]
+    try:
+        total = run_source(gate["n_source"], since, until, query_fn=query_fn)["value"] or 0
+    except rm_common.Unavailable:
+        if not hard_by_sites:
+            raise
+        total = None
     rate_pct = count / total * 100 if total else 0.0
-    hard = len(sites) >= hard_cfg["min_sites"] or rate_pct > hard_cfg["max_rate_pct"]
+    hard = hard_by_sites or rate_pct > hard_cfg["max_rate_pct"]
     excluded = []
     for e in exclusions:
         try:
@@ -207,9 +215,10 @@ def errors_check(gate, since, until, *, config, query_fn):
         outcome = "thin"
     else:
         outcome = "fail" if count > threshold else "pass"
-    return _result(gate, outcome, count, threshold, total,
-                   f"{count} countable errors at {len(sites)} sites, {rate_pct:.3f}% of {total} flag-path rows",
-                   hard=hard, sites=sites, excluded=excluded)
+    detail = (f"{count} countable errors at {len(sites)} sites, flag-path total and rate unknown: "
+              "denominator query unavailable" if total is None else
+              f"{count} countable errors at {len(sites)} sites, {rate_pct:.3f}% of {total} flag-path rows")
+    return _result(gate, outcome, count, threshold, total, detail, hard=hard, sites=sites, excluded=excluded)
 
 
 def wrong_host_check(gate, since, until, *, config, query_fn):
@@ -309,7 +318,7 @@ def main(argv=None, *, run=subprocess.run, which=None):
             return query_fn
 
         validate_config(config)
-        results, unavailable = [], []
+        results, unavailable, rejected = [], [], []
         for g in config["gates"]:
             try:
                 results.append(evaluate(g, args.since, args.until, step_pct=args.step, config=config,
@@ -317,6 +326,11 @@ def main(argv=None, *, run=subprocess.run, which=None):
             except rm_common.Unavailable as error:
                 unavailable.append(error)
                 results.append(_result(g, "thin", detail=f"newrelic unavailable: {error}"))
+            except rm_common.UsageError as error:
+                rejected.append(error)
+                results.append(_result(g, "thin", detail=f"configuration error: {error}"))
+        if rejected and not any(r.get("hard") for r in results):
+            raise rejected[0]
         if unavailable and len(unavailable) == len(results):
             raise unavailable[0]
     except (rm_common.UsageError, rm_common.Unavailable) as error:
@@ -328,7 +342,7 @@ def main(argv=None, *, run=subprocess.run, which=None):
     outcome = verdict(results)
     excluded = [e for r in results for e in r.get("excluded", [])]
     rm_common.emit({"verdict": outcome, "since": args.since, "until": args.until, "results": results,
-                    "excluded": excluded, "queries": queries},
+                    "excluded": excluded, "config_errors": [str(e) for e in rejected], "queries": queries},
                    f"{outcome}: {sum(r['result'] == 'pass' for r in results)}/{len(results)} gates passed")
     return EXIT[outcome]
 
