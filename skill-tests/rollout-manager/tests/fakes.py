@@ -97,12 +97,11 @@ class FakeLd:
         if verb == ["contexts", "evaluate-instance"]:
             context = json.loads(arg(argv, "--data"))
             value, kind, rule_id = self.evaluator(context)
-            reason = {"kind": kind}
-            if rule_id:
-                reason["ruleId"] = rule_id
-            return done(json.dumps({"items": [
-                {"name": "other-flag", "_value": False, "reason": {"kind": "OFF"}},
-                {"name": self.flag["key"], "_value": value, "reason": reason}]}))
+            reason = {"kind": kind, "ruleIndex": -1, "ruleID": rule_id or "", "prerequisiteKey": "",
+                      "inExperiment": False, "errorKind": ""}
+            return done(json.dumps({"totalCount": 2, "_links": {}, "items": [
+                {"key": "other-flag", "name": "Other", "_value": False, "reason": {"kind": "OFF"}},
+                {"key": self.flag["key"], "name": "Display Name", "_value": value, "reason": reason}]}))
         if verb == ["audit-log", "list"]:
             return done(json.dumps({"items": self.audit}))
         return done("", 1, f"unexpected argv {argv}")

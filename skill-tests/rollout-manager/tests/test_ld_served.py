@@ -1,0 +1,154 @@
+import contextlib
+import io
+import json
+import pathlib
+import tempfile
+import unittest
+
+import fakes
+import ld_served
+import ld_state
+import rm_common
+
+T = 1_800_000_000_000
+
+
+def sample(n):
+    return {"fixed": [{"key": f"s-{i}", "attributes": {"platform": "iOS"}} for i in range(n)]}
+
+
+def evaluator(hits, bad_excluded=False, rule_id=""):
+    def evaluate(context):
+        key = context["key"]
+        if key == "i-1":
+            return True, "TARGET_MATCH", ""
+        if key == "x-1":
+            return bad_excluded, "TARGET_MATCH", ""
+        index = int(key.split("-")[1])
+        kind = "RULE_MATCH" if rule_id else "FALLTHROUGH"
+        return index < hits, kind, rule_id
+    return evaluate
+
+
+class ContextTests(unittest.TestCase):
+    def test_build_context_requires_bucket_and_clause_attrs(self):
+        cfg = fakes.example_config()
+        cfg["flag"]["bucket_by"] = "siteId"
+        entry = {"key": "k", "attributes": {"siteId": "1", "platform": "iOS"}}
+        self.assertEqual(ld_served.build_context(entry, cfg, {"platform"}),
+                         {"kind": "user", "key": "k", "siteId": "1", "platform": "iOS"})
+        with self.assertRaises(rm_common.UsageError):
+            ld_served.build_context({"key": "k", "attributes": {"platform": "iOS"}}, cfg, {"platform"})
+        with self.assertRaises(rm_common.UsageError):
+            ld_served.build_context({"key": "k", "attributes": {"siteId": "1"}}, cfg, {"platform"})
+
+    def test_clause_attributes_skip_segments_and_key(self):
+        flag = fakes.flag_json(rules=[
+            fakes.rule("r1", pct=5, clauses=[{"attribute": "platform", "op": "in", "values": ["iOS"]},
+                                             {"attribute": "key", "op": "in", "values": ["a"]}]),
+            fakes.rule("r2", variation=0, clauses=[{"attribute": "segmentMatch", "op": "segmentMatch",
+                                                    "values": ["seg"]}])])
+        self.assertEqual(ld_served.clause_attributes(ld_state.normalise(flag, "production")), {"platform"})
+
+
+class ShareTests(unittest.TestCase):
+    def test_share_ok_edges(self):
+        self.assertTrue(ld_served.share_ok(0, 200, 0))
+        self.assertFalse(ld_served.share_ok(1, 200, 0))
+        self.assertTrue(ld_served.share_ok(200, 200, 100))
+        self.assertFalse(ld_served.share_ok(199, 200, 100))
+        self.assertTrue(ld_served.share_ok(20, 200, 10))
+        self.assertFalse(ld_served.share_ok(45, 200, 10))
+        self.assertFalse(ld_served.share_ok(0, 0, 10))
+
+
+class EvaluateTests(unittest.TestCase):
+    def test_evaluate_reads_reason_and_rule(self):
+        ld = fakes.FakeLd(fakes.flag_json(), evaluator=lambda c: (True, "RULE_MATCH", "r-ios"))
+        result = ld_served.evaluate(fakes.example_config(), {"kind": "user", "key": "k"}, run=ld, ldcli="ldcli")
+        self.assertEqual(result, {"value": True, "reason_kind": "RULE_MATCH", "rule_id": "r-ios"})
+        argv = ld.calls[0]
+        self.assertEqual(argv[1:3], ["contexts", "evaluate-instance"])
+        self.assertEqual(argv[argv.index("--environment") + 1], "production")
+
+    def test_flag_missing_from_results_is_usage_error(self):
+        ld = fakes.FakeLd(fakes.flag_json(key="another"), evaluator=lambda c: (True, "FALLTHROUGH", ""))
+        with self.assertRaises(rm_common.UsageError):
+            ld_served.evaluate(fakes.example_config(), {"kind": "user", "key": "k"}, run=ld, ldcli="ldcli")
+
+
+class MainTests(unittest.TestCase):
+    def run_main(self, cfg, ld, nr=None, extra=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "config.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = ld_served.main(["--config", str(path), *extra], run=fakes.routed(ld=ld, nr=nr),
+                                      which=lambda n: n, now=lambda: T)
+        return code, json.loads(out.getvalue()) if out.getvalue() else None
+
+    def config(self, n=200):
+        cfg = fakes.example_config()
+        cfg["contexts"]["sample"] = sample(n)
+        cfg["contexts"]["internal"] = [{"key": "i-1", "attributes": {"platform": "iOS"}}]
+        cfg["contexts"]["excluded"] = [{"key": "x-1", "attributes": {"platform": "iOS"}}]
+        return cfg
+
+    def flag(self):
+        return fakes.flag_json(fallthrough_pct=10, rules=[fakes.rule("r-and", variation=1)])
+
+    def test_internal_and_excluded_expectations(self):
+        code, out = self.run_main(self.config(), fakes.FakeLd(self.flag(), evaluator=evaluator(20)))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["sample"]["hits"], 20)
+        self.assertEqual(out["sample"]["considered"], 200)
+        code, out = self.run_main(self.config(), fakes.FakeLd(self.flag(), evaluator=evaluator(20, bad_excluded=True)))
+        self.assertEqual(code, 1)
+        self.assertFalse(out["excluded"][0]["ok"])
+
+    def test_main_exit_1_when_share_off(self):
+        code, out = self.run_main(self.config(), fakes.FakeLd(self.flag(), evaluator=evaluator(45)))
+        self.assertEqual(code, 1)
+        self.assertFalse(out["sample"]["ok"])
+
+    def test_rule_moving_part_counts_only_rule_matches(self):
+        cfg = self.config()
+        cfg["flag"]["moving_part"] = {"rule_id": "r-ios"}
+        flag = fakes.flag_json(fixed=1, rules=[fakes.rule("r-ios", pct=10)])
+
+        def evaluate(context):
+            index = int(context["key"].split("-")[1]) if context["key"].startswith("s-") else -1
+            if context["key"] in ("i-1", "x-1"):
+                return context["key"] == "i-1", "TARGET_MATCH", ""
+            if index >= 100:
+                return False, "FALLTHROUGH", ""
+            return index < 10, "RULE_MATCH", "r-ios"
+
+        code, out = self.run_main(cfg, fakes.FakeLd(flag, evaluator=evaluate))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["sample"]["considered"], 100)
+
+    def test_sample_override_limits_contexts(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(2))
+        code, out = self.run_main(self.config(), ld, extra=["--sample", "20"])
+        self.assertEqual(out["sample"]["considered"], 20)
+        self.assertEqual(len([c for c in ld.calls if c[1] == "contexts"]), 22)
+
+    def test_sample_from_nrql_dedupes(self):
+        cfg = fakes.example_config()
+        cfg["contexts"]["sample"] = {"nrql": "SELECT site, plat FROM T SINCE {since} UNTIL {until} LIMIT MAX",
+                                     "account": "main", "key_field": "site",
+                                     "attribute_fields": {"platform": "plat"}}
+        cfg["contexts"]["sample_size"] = 3
+        nr = fakes.FakeNr(lambda q, s, u: [{"site": 1, "plat": "iOS"}, {"site": 1, "plat": "iOS"},
+                                           {"site": 2, "plat": "iOS"}, {"site": 3}, {"site": 4}])
+        entries = ld_served.sample_entries(cfg, run=fakes.routed(nr=nr), which=lambda n: n, now_ms=T)
+        self.assertEqual(entries, [{"key": "1", "attributes": {"platform": "iOS"}},
+                                   {"key": "2", "attributes": {"platform": "iOS"}},
+                                   {"key": "3", "attributes": {}}])
+        self.assertIn(f"SINCE {T - 24 * 3_600_000} UNTIL {T}", nr.queries[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
