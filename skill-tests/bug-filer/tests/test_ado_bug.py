@@ -1,9 +1,19 @@
+import base64
+import contextlib
+import datetime
+import http.server
+import io
+import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 SKILL = REPO / "skills" / "team-tooling" / "bug-filer"
@@ -126,6 +136,259 @@ class LintTests(unittest.TestCase):
         self.assertNotIn(b"UnicodeEncodeError", run.stderr)
         self.assertIn(b"ERROR", run.stdout)
 
+
+class FakeResponse:
+    def __init__(self, status, payload, content_type):
+        self.status = status
+        self.headers = {"Content-Type": content_type}
+        self._body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+
+    def read(self):
+        return self._body
+
+
+class FakeAdo:
+    """Opener stand-in: routes (method, url regex) to canned responses and records requests."""
+
+    def __init__(self):
+        self.routes = []
+        self.requests = []
+
+    def on(self, method, pattern, payload=None, status=200, content_type="application/json; charset=utf-8"):
+        self.routes.append((method, re.compile(pattern), status, payload if payload is not None else {}, content_type))
+        return self
+
+    def __call__(self, req, timeout=None):
+        body = json.loads(req.data) if req.data else None
+        self.requests.append({"method": req.get_method(), "url": req.full_url,
+                              "headers": dict(req.header_items()), "body": body})
+        for method, pattern, status, payload, content_type in reversed(self.routes):
+            if method == req.get_method() and pattern.search(req.full_url):
+                response = FakeResponse(status, payload, content_type)
+                if status >= 300:
+                    raise urllib.error.HTTPError(req.full_url, status, "err", {}, io.BytesIO(response.read()))
+                return response
+        raise AssertionError(f"unrouted {req.get_method()} {req.full_url}")
+
+    def urls(self, method=None):
+        return [r["url"] for r in self.requests if method in (None, r["method"])]
+
+    def wiql(self):
+        return [r["body"]["query"] for r in self.requests if "/wiql" in r["url"]]
+
+
+def item(id, title="LedgerClient: retries 409", state="New", area="Widgets\\Payments",
+         creator="Pat Doe", tags="LedgerClient", created="2026-11-20T10:00:00Z",
+         closed=None, changed="2026-11-21T10:00:00Z", relations=None, repro="<h3>Summary</h3><p>x</p>"):
+    fields = {"System.Title": title, "System.State": state, "System.AreaPath": area,
+              "System.IterationPath": "Widgets", "System.CreatedDate": created,
+              "System.ChangedDate": changed,
+              "System.CreatedBy": {"displayName": creator, "uniqueName": creator.replace(" ", ".") + "@contoso.example"},
+              "System.Tags": tags, "Microsoft.VSTS.Common.Severity": "3 - Medium",
+              "Microsoft.VSTS.TCM.ReproSteps": repro}
+    if closed:
+        fields["Microsoft.VSTS.Common.ClosedDate"] = closed
+    return {"id": id, "fields": fields, "relations": relations or []}
+
+
+STATES = {"value": [{"name": "New", "category": "Proposed"}, {"name": "Committed", "category": "InProgress"},
+                    {"name": "Resolved", "category": "Resolved"}, {"name": "Done", "category": "Completed"},
+                    {"name": "Removed", "category": "Removed"}]}
+
+ORG = ["--org", "contoso", "--project", "Widgets"]
+
+
+class AdoTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = pathlib.Path(self.tmp.name)
+        self.fake = FakeAdo()
+        patches = [mock.patch.object(ado_bug, "_OPENER", self.fake),
+                   mock.patch.dict(os.environ, {"AZURE_DEVOPS_EXT_PAT": "secretpat", "BUG_FILER_HOME": str(self.home)})]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def write_config(self, creators=("Integration Bot",), tags=("CustomerCase",)):
+        (self.home / "config.json").write_text(
+            json.dumps({"exclude_creators": list(creators), "exclude_tags": list(tags)}), encoding="utf-8")
+
+    def run_main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = ado_bug.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def client(self):
+        return ado_bug.AdoClient("contoso", "Widgets", "secretpat", opener=self.fake)
+
+
+class ClientTests(AdoTestCase):
+    def test_auth_header_is_basic_with_empty_user_and_pat_never_in_errors(self):
+        self.fake.on("GET", r"/wit/workitems/7\?", item(7))
+        self.client().request("GET", "wit/workitems/7", api_version="7.1")
+        expected = "Basic " + base64.b64encode(b":secretpat").decode()
+        self.assertEqual(self.fake.requests[0]["headers"]["Authorization"], expected)
+
+        self.fake.on("GET", r"/wit/workitems/8\?", {"message": "TF400813: not authorized"}, status=401)
+        with self.assertRaises(ado_bug.AdoError) as caught:
+            self.client().request("GET", "wit/workitems/8", api_version="7.1")
+        self.assertEqual(caught.exception.status, 401)
+        self.assertNotIn("secretpat", str(caught.exception))
+        self.assertNotIn(base64.b64encode(b":secretpat").decode(), str(caught.exception))
+
+    def test_203_html_page_is_auth_error(self):
+        self.fake.on("GET", r"/wit/workitems", b"<html>Sign in</html>", status=203, content_type="text/html")
+        code, _, err = self.run_main("get", *ORG, "--id", "7")
+        self.assertEqual(code, 5)
+        self.assertIn("ADO auth failed", err)
+
+    def test_wiql_literal_doubles_quotes(self):
+        self.assertEqual(ado_bug.wiql_literal("Can't"), "'Can''t'")
+        self.write_config()
+        self.fake.on("POST", r"/wit/wiql", {"workItems": []})
+        self.run_main("recent", *ORG, "--area", "Widgets\\Pay'ments")
+        self.assertIn("'Widgets\\Pay''ments'", self.fake.wiql()[0])
+
+    def test_get_items_chunks_at_200(self):
+        self.fake.on("GET", r"/wit/workitems\?", {"value": []})
+        ado_bug.get_items(self.client(), list(range(1, 251)))
+        gets = self.fake.urls("GET")
+        self.assertEqual(len(gets), 2)
+        counts = [len(re.search(r"ids=([0-9,%C]+)", u).group(1).replace("%2C", ",").split(",")) for u in gets]
+        self.assertEqual(counts, [200, 50])
+
+    def test_api_versions_pinned(self):
+        self.fake.on("GET", r"/wit/workitems", {"value": [item(7)]})
+        self.fake.on("GET", r"/comments", {"comments": []})
+        self.run_main("get", *ORG, "--id", "7")
+        self.client().request("GET", "wit/workItems/1/comments", api_version=ado_bug.API_VERSIONS["comments"])
+        self.assertIn("api-version=7.1", self.fake.urls()[0])
+        self.assertNotIn("preview", self.fake.urls()[0])
+        self.assertIn("api-version=7.1-preview.4", self.fake.urls()[-1])
+
+    def test_redirect_is_refused_and_auth_not_forwarded(self):
+        hits = []
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        target = http.server.HTTPServer(("127.0.0.1", 0), Target)
+
+        class Redirector(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{target.server_port}/stolen")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        source = http.server.HTTPServer(("127.0.0.1", 0), Redirector)
+        for server in (target, source):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+        client = ado_bug.AdoClient("contoso", "Widgets", "secretpat")
+        client.base_host = f"http://127.0.0.1:{source.server_port}"
+        with self.assertRaises(ado_bug.AdoError) as caught:
+            client.request("GET", "wit/workitems/1", api_version="7.1")
+        self.assertEqual(caught.exception.status, 302)
+        self.assertEqual(hits, [])
+
+
+class ReadCommandTests(AdoTestCase):
+    def test_recent_query_and_exclusions(self):
+        self.write_config()
+        self.fake.on("POST", r"/wit/wiql", {"workItems": [{"id": 1}, {"id": 2}, {"id": 3}]})
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [
+            item(1), item(2, creator="Integration Bot"), item(3, tags="LedgerClient; CustomerCase")]})
+        code, out, _ = self.run_main("recent", *ORG, "--area", "Widgets\\Payments")
+        self.assertEqual(code, 0)
+        query = self.fake.wiql()[0]
+        for part in ("[System.TeamProject] = @project", "[System.AreaPath] UNDER",
+                     "[System.WorkItemType] = 'Bug'", "[System.CreatedDate] >= @today-90"):
+            self.assertIn(part, query)
+        self.assertEqual([r["id"] for r in json.loads(out)], [1])
+
+    def test_recent_missing_config_exits_3(self):
+        code, _, err = self.run_main("recent", *ORG, "--area", "Widgets\\Payments")
+        self.assertEqual(code, 3)
+        self.assertIn("config.json missing", err)
+        self.assertEqual(self.fake.requests, [])
+
+    def test_recent_empty_area_prints_empty_list(self):
+        self.write_config()
+        self.fake.on("POST", r"/wit/wiql", {"workItems": []})
+        code, out, _ = self.run_main("recent", *ORG, "--area", "Widgets\\Payments")
+        self.assertEqual((code, json.loads(out)), (0, []))
+
+    def test_dupes_split_and_in_area(self):
+        self.write_config()
+        today = datetime.date.today()
+        recent = (today - datetime.timedelta(days=30)).isoformat() + "T00:00:00Z"
+        old = (today - datetime.timedelta(days=400)).isoformat() + "T00:00:00Z"
+        self.fake.on("POST", r"/wit/wiql", {"workItems": [{"id": 1}, {"id": 2}, {"id": 3}]})
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [
+            item(1, state="Committed"),
+            item(2, state="Done", area="Widgets\\Orders", closed=recent),
+            item(3, state="Done", closed=old)]})
+        code, out, _ = self.run_main("dupes", *ORG, "--term", "ShouldRetry", "--tag", "LedgerClient",
+                                     "--area", "Widgets\\Payments")
+        self.assertEqual(code, 0)
+        result = json.loads(out)
+        self.assertEqual([(r["id"], r["in_area"]) for r in result["open"]], [(1, True)])
+        self.assertEqual([(r["id"], r["in_area"]) for r in result["closed"]], [(2, False)])
+        query = self.fake.wiql()[0]
+        for part in ("[System.Title] CONTAINS", "[Microsoft.VSTS.TCM.ReproSteps] CONTAINS WORDS",
+                     "[System.Tags] CONTAINS"):
+            self.assertIn(part, query)
+
+    def test_dupes_state_case_and_retired_states(self):
+        today = datetime.date(2026, 12, 7)
+        recent = "2026-11-30T00:00:00Z"
+        old = "2025-01-01T00:00:00Z"
+        items = [item(1, state="done", closed=recent),
+                 item(2, state="Retired", changed=recent),
+                 item(3, state="Retired", changed=old),
+                 item(4, state="committed")]
+        split = ado_bug.split_dupes(items, {s["name"]: s["category"] for s in STATES["value"]}, today)
+        self.assertEqual([i["id"] for i in split["open"]], [4])
+        self.assertEqual([i["id"] for i in split["closed"]], [1, 2])
+
+    def test_queries_are_project_scoped(self):
+        self.write_config()
+        self.fake.on("POST", r"/wit/wiql", {"workItems": []})
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.run_main("recent", *ORG, "--area", "Widgets\\Payments")
+        self.run_main("dupes", *ORG, "--term", "ShouldRetry")
+        self.assertEqual(len(self.fake.wiql()), 2)
+        for query in self.fake.wiql():
+            self.assertIn("[System.TeamProject] = @project", query)
+
+    def test_iteration_current(self):
+        self.fake.on("GET", r"/teamsettings/iterations", {"value": [
+            {"name": "Sprint 12", "path": "Widgets\\Sprint 12",
+             "attributes": {"startDate": "2026-12-01T00:00:00Z", "finishDate": "2026-12-14T00:00:00Z"}}]})
+        code, out, _ = self.run_main("iteration", *ORG, "--team", "Payments")
+        self.assertEqual(code, 0)
+        self.assertIn("/contoso/Widgets/Payments/_apis/work/teamsettings/iterations?", self.fake.urls()[0])
+        self.assertEqual(json.loads(out)["path"], "Widgets\\Sprint 12")
+
+    def test_iteration_unknown_team_exits_1(self):
+        self.fake.on("GET", r"/teamsettings/iterations", {"message": "team not found"}, status=404)
+        code, _, err = self.run_main("iteration", *ORG, "--team", "Nobody")
+        self.assertEqual(code, 1)
+        self.assertIn("Nobody", err)
 
 if __name__ == "__main__":
     unittest.main()

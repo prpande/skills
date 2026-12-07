@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import datetime
+import json
+import os
 import pathlib
 import re
 import sys
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 REQUIRED_SECTIONS = ("Summary", "Steps to reproduce", "Actual", "Expected", "Impact")
 OPTIONAL_SECTIONS = ("Related",)
@@ -178,12 +184,304 @@ def cmd_lint(args) -> int:
     return 1 if result.errors else 0
 
 
+API_VERSIONS = {"workitems": "7.1", "wiql": "7.1", "states": "7.1", "iterations": "7.1",
+                "comments": "7.1-preview.4"}
+BATCH_LIMIT = 200
+CLOSED_CATEGORIES = ("Completed", "Removed")
+AUTH_FAILED = "ADO auth failed (HTTP {status}); check AZURE_DEVOPS_EXT_PAT"
+_OPENER = None
+
+
+class CliExit(Exception):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class AdoError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _default_open():
+    return urllib.request.build_opener(_RefuseRedirects()).open
+
+
+class AdoClient:
+    def __init__(self, org: str, project: str, pat: str, opener=None):
+        self.org = org
+        self.project = project
+        self.base_host = "https://dev.azure.com"
+        self._auth = "Basic " + base64.b64encode(f":{pat}".encode()).decode()
+        self._open = opener or _default_open()
+
+    def url(self, path: str, *, api_version: str, project_scoped: bool = True,
+            team: str | None = None, params: dict | None = None) -> str:
+        segments = [self.org] + ([self.project] if project_scoped else []) + ([team] if team else [])
+        base = "/".join([self.base_host] + [quote(s, safe="") for s in segments])
+        query = urlencode({**(params or {}), "api-version": api_version}, safe="$,", quote_via=quote)
+        return f"{base}/_apis/{quote(path, safe='/$')}?{query}"
+
+    def request(self, method: str, path: str, *, api_version: str, body=None,
+                content_type: str = "application/json", project_scoped: bool = True,
+                team: str | None = None, params: dict | None = None) -> dict:
+        url = self.url(path, api_version=api_version, project_scoped=project_scoped, team=team, params=params)
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Authorization": self._auth, "Accept": "application/json"}
+        if data is not None:
+            headers["Content-Type"] = content_type
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            response = self._open(req, timeout=60)
+        except urllib.error.HTTPError as e:
+            raise AdoError(e.code, _http_error_message(e, method, path)) from None
+        except urllib.error.URLError as e:
+            raise AdoError(0, f"ADO unreachable on {method} {path}: {e.reason}") from None
+        raw = response.read()
+        if "json" not in (response.headers.get("Content-Type") or ""):
+            raise AdoError(response.status, AUTH_FAILED.format(status=response.status))
+        return json.loads(raw) if raw else {}
+
+
+def _http_error_message(e: urllib.error.HTTPError, method: str, path: str) -> str:
+    if 300 <= e.code < 400:
+        return f"unexpected redirect from ADO (HTTP {e.code}) on {method} {path}"
+    if e.code in (401, 203):
+        return AUTH_FAILED.format(status=e.code)
+    try:
+        detail = json.loads(e.read()).get("message", "")
+    except (ValueError, AttributeError):
+        detail = ""
+    return f"ADO HTTP {e.code} on {method} {path}: {detail}".rstrip(": ")
+
+
+def pat_from_env() -> str:
+    pat = os.environ.get("AZURE_DEVOPS_EXT_PAT", "").strip()
+    if not pat:
+        raise CliExit(2, "AZURE_DEVOPS_EXT_PAT is not set")
+    return pat
+
+
+def make_client(args) -> AdoClient:
+    return AdoClient(args.org, args.project, pat_from_env(), opener=_OPENER)
+
+
+def bug_filer_home() -> pathlib.Path:
+    home = pathlib.Path(os.environ.get("BUG_FILER_HOME") or pathlib.Path.home() / ".claude" / "bug-filer")
+    home.mkdir(parents=True, exist_ok=True)
+    return home
+
+
+def load_config(home: pathlib.Path) -> dict:
+    path = home / "config.json"
+    if not path.exists():
+        raise CliExit(3, f"config.json missing at {path}; ask the user for integration accounts "
+                         "and customer-case tags and write it")
+    config = json.loads(path.read_text(encoding="utf-8"))
+    return {"exclude_creators": config.get("exclude_creators", []),
+            "exclude_tags": config.get("exclude_tags", [])}
+
+
+def wiql_literal(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
+
+
+def run_wiql(client: AdoClient, query: str) -> list[int]:
+    result = client.request("POST", "wit/wiql", api_version=API_VERSIONS["wiql"], body={"query": query})
+    return [w["id"] for w in result.get("workItems", [])]
+
+
+def get_items(client: AdoClient, ids: list[int]) -> list[dict]:
+    items = []
+    for start in range(0, len(ids), BATCH_LIMIT):
+        chunk = ids[start:start + BATCH_LIMIT]
+        result = client.request("GET", "wit/workitems", api_version=API_VERSIONS["workitems"],
+                                params={"ids": ",".join(map(str, chunk)), "$expand": "relations"})
+        items.extend(result.get("value", []))
+    return items
+
+
+def _tags(fields: dict) -> list[str]:
+    return [t.strip() for t in (fields.get("System.Tags") or "").split(";") if t.strip()]
+
+
+def _relation_id(relation: dict) -> int | None:
+    tail = relation.get("url", "").rstrip("/").rsplit("/", 1)[-1]
+    return int(tail) if tail.isdigit() else None
+
+
+def is_excluded(item: dict, config: dict) -> bool:
+    fields = item.get("fields", {})
+    creator = fields.get("System.CreatedBy") or {}
+    names = {str(creator.get(k, "")).lower() for k in ("displayName", "uniqueName")} - {""}
+    if names & {c.lower() for c in config["exclude_creators"]}:
+        return True
+    return bool({t.lower() for t in _tags(fields)} & {t.lower() for t in config["exclude_tags"]})
+
+
+def summarize(item: dict) -> dict:
+    fields = item.get("fields", {})
+    relations = item.get("relations") or []
+    parent = next((_relation_id(r) for r in relations if r.get("rel") == "System.LinkTypes.Hierarchy-Reverse"), None)
+    return {
+        "id": item["id"],
+        "title": fields.get("System.Title"),
+        "state": fields.get("System.State"),
+        "created": fields.get("System.CreatedDate"),
+        "created_by": (fields.get("System.CreatedBy") or {}).get("displayName"),
+        "area": fields.get("System.AreaPath"),
+        "iteration": fields.get("System.IterationPath"),
+        "severity": fields.get("Microsoft.VSTS.Common.Severity"),
+        "priority": fields.get("Microsoft.VSTS.Common.Priority"),
+        "tags": _tags(fields),
+        "parent": parent,
+        "related": [_relation_id(r) for r in relations if r.get("rel") == "System.LinkTypes.Related"],
+        "repro_excerpt": parse_html(fields.get("Microsoft.VSTS.TCM.ReproSteps") or "").text[:600],
+    }
+
+
+def state_categories(client: AdoClient) -> dict[str, str]:
+    result = client.request("GET", "wit/workitemtypes/Bug/states", api_version=API_VERSIONS["states"])
+    return {s["name"]: s["category"] for s in result.get("value", [])}
+
+
+def _date(value: str | None) -> datetime.date | None:
+    return datetime.date.fromisoformat(value[:10]) if value else None
+
+
+def state_category(state: str | None, categories: dict[str, str]) -> str:
+    # Old items keep state names the Bug type no longer lists, or in other casing; treat those as closed.
+    lowered = {name.lower(): category for name, category in categories.items()}
+    return lowered.get((state or "").lower(), "Removed")
+
+
+def split_dupes(items: list[dict], categories: dict, today: datetime.date,
+                closed_window_days: int = 180) -> dict:
+    result = {"open": [], "closed": []}
+    for item in items:
+        fields = item.get("fields", {})
+        if state_category(fields.get("System.State"), categories) not in CLOSED_CATEGORIES:
+            result["open"].append(item)
+            continue
+        closed = _date(fields.get("Microsoft.VSTS.Common.ClosedDate") or fields.get("System.ChangedDate"))
+        if closed and (today - closed).days <= closed_window_days:
+            result["closed"].append(item)
+    return result
+
+
+def _under(area: str | None, candidate: str | None) -> bool:
+    if not area or not candidate:
+        return False
+    a, c = area.lower().rstrip("\\"), candidate.lower()
+    return c == a or c.startswith(a + "\\")
+
+
+def _print_json(value) -> None:
+    print(json.dumps(value, indent=2, ensure_ascii=False))
+
+
+def cmd_get(args) -> int:
+    client = make_client(args)
+    items = get_items(client, [args.id])
+    if not items:
+        raise CliExit(1, f"work item {args.id} not found")
+    _print_json(summarize(items[0]) | {"fields": items[0].get("fields", {})})
+    return 0
+
+
+def cmd_recent(args) -> int:
+    config = load_config(bug_filer_home())
+    client = make_client(args)
+    query = ("SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project "
+             "AND [System.WorkItemType] = 'Bug' "
+             f"AND [System.AreaPath] UNDER {wiql_literal(args.area)} "
+             f"AND [System.CreatedDate] >= @today-{int(args.days)} "
+             "ORDER BY [System.CreatedDate] DESC")
+    items = get_items(client, run_wiql(client, query))
+    _print_json([summarize(i) for i in items if not is_excluded(i, config)])
+    return 0
+
+
+def cmd_dupes(args) -> int:
+    if not args.term and not args.tag:
+        raise CliExit(2, "dupes needs at least one --term or --tag")
+    config = load_config(bug_filer_home())
+    client = make_client(args)
+    clauses = []
+    for term in args.term:
+        clauses.append(f"[System.Title] CONTAINS {wiql_literal(term)}")
+        clauses.append(f"[Microsoft.VSTS.TCM.ReproSteps] CONTAINS WORDS {wiql_literal(term)}")
+    for tag in args.tag:
+        clauses.append(f"[System.Tags] CONTAINS {wiql_literal(tag)}")
+    query = ("SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project "
+             "AND [System.WorkItemType] = 'Bug' AND (" + " OR ".join(clauses) + ")")
+    items = [i for i in get_items(client, run_wiql(client, query)) if not is_excluded(i, config)]
+    split = split_dupes(items, state_categories(client), datetime.date.today())
+    _print_json({kind: [summarize(i) | {"in_area": _under(args.area, i["fields"].get("System.AreaPath"))}
+                        for i in found] for kind, found in split.items()})
+    return 0
+
+
+def cmd_iteration(args) -> int:
+    client = make_client(args)
+    missing = CliExit(1, f"no current iteration for team {args.team}; ask the user for the iteration")
+    try:
+        result = client.request("GET", "work/teamsettings/iterations", api_version=API_VERSIONS["iterations"],
+                                team=args.team, params={"$timeframe": "current"})
+    except AdoError as e:
+        if e.status == 404:
+            raise missing from None
+        raise
+    if not result.get("value"):
+        raise missing
+    current = result["value"][0]
+    attributes = current.get("attributes") or {}
+    _print_json({"path": current.get("path"), "start": attributes.get("startDate"),
+                 "finish": attributes.get("finishDate")})
+    return 0
+
+
+def _add_target(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--org", required=True)
+    p.add_argument("--project", required=True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ado_bug.py")
     sub = parser.add_subparsers(dest="command", required=True)
+
     p = sub.add_parser("lint", help="check a ReproSteps HTML file")
     p.add_argument("--file", required=True)
     p.set_defaults(func=cmd_lint)
+
+    p = sub.add_parser("get", help="one work item as JSON")
+    _add_target(p)
+    p.add_argument("--id", type=int, required=True)
+    p.set_defaults(func=cmd_get)
+
+    p = sub.add_parser("recent", help="engineer-filed bugs created in an area recently")
+    _add_target(p)
+    p.add_argument("--area", required=True)
+    p.add_argument("--days", type=int, default=90)
+    p.set_defaults(func=cmd_recent)
+
+    p = sub.add_parser("dupes", help="open and recently closed bugs matching symbols or a tag")
+    _add_target(p)
+    p.add_argument("--term", action="append", default=[])
+    p.add_argument("--tag", action="append", default=[])
+    p.add_argument("--area")
+    p.set_defaults(func=cmd_dupes)
+
+    p = sub.add_parser("iteration", help="a team's current iteration")
+    _add_target(p)
+    p.add_argument("--team", required=True)
+    p.set_defaults(func=cmd_iteration)
     return parser
 
 
@@ -192,7 +490,14 @@ def main(argv: list[str] | None = None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     args = build_parser().parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    except CliExit as e:
+        print(str(e), file=sys.stderr)
+        return e.code
+    except AdoError as e:
+        print(str(e), file=sys.stderr)
+        return 5
 
 
 if __name__ == "__main__":
