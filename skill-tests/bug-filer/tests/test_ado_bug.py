@@ -217,6 +217,98 @@ class DraftTests(unittest.TestCase):
             self.assertIn(word, joined)
 
 
+def entry(id, **overrides):
+    base = {"org": "contoso", "project": "Widgets", "id": str(id), "kind": "filed", "area": "Widgets\\Payments",
+            "pbi": "101", "filed": "2026-12-07", "state": "New", "comments": "0", "assigned": "no",
+            "checked": "2026-12-07", "note": ""}
+    base.update(overrides)
+    return base
+
+
+class LedgerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = pathlib.Path(self.tmp.name) / "nested" / "home"
+        patcher = mock.patch.dict(os.environ, {"BUG_FILER_HOME": str(self.home)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_round_trip_creates_home_and_escapes_pipes(self):
+        self.assertFalse(self.home.exists())
+        home = ado_bug.bug_filer_home()
+        ado_bug.upsert_entry(home, entry(1, note="a|b", pbi=None))
+        self.assertEqual(ado_bug.read_ledger(home)[0]["pbi"], "")
+        self.assertEqual(ado_bug.read_ledger(home)[0]["note"], "a|b")
+        self.assertEqual(ado_bug.read_ledger(home)[0]["area"], "Widgets\\Payments")
+
+    def test_upsert_replaces_by_key_case_insensitive_org(self):
+        home = ado_bug.bug_filer_home()
+        ado_bug.upsert_entry(home, entry(1))
+        ado_bug.upsert_entry(home, entry(1, org="CONTOSO", state="Committed"))
+        ado_bug.upsert_entry(home, entry(2))
+        entries = ado_bug.read_ledger(home)
+        self.assertEqual([(e["id"], e["state"]) for e in entries], [("1", "Committed"), ("2", "New")])
+
+    def test_only_if_absent_keeps_existing(self):
+        home = ado_bug.bug_filer_home()
+        ado_bug.upsert_entry(home, entry(1, kind="filed"))
+        ado_bug.upsert_entry(home, entry(1, kind="commented"), only_if_absent=True)
+        self.assertEqual(ado_bug.read_ledger(home)[0]["kind"], "filed")
+
+    def test_interleaved_writers_lose_nothing(self):
+        home = ado_bug.bug_filer_home()
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def writer(offset):
+            barrier.wait()
+            try:
+                for i in range(25):
+                    ado_bug.upsert_entry(home, entry(offset + i))
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+
+        threads = [threading.Thread(target=writer, args=(n,)) for n in (0, 100)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(ado_bug.read_ledger(home)), 50)
+
+    def test_stale_lock_is_broken(self):
+        home = ado_bug.bug_filer_home()
+        lock = home / "filed.md.lock"
+        lock.write_text("")
+        hour_ago = datetime.datetime.now().timestamp() - 3600
+        os.utime(lock, (hour_ago, hour_ago))
+        ado_bug.upsert_entry(home, entry(1), timeout=2)
+        self.assertEqual(len(ado_bug.read_ledger(home)), 1)
+
+    def test_lock_that_ages_during_wait_is_broken(self):
+        home = ado_bug.bug_filer_home()
+        (home / "filed.md.lock").write_text("")
+        ado_bug.upsert_entry(home, entry(1), timeout=3, stale_after=0.3)
+        self.assertEqual(len(ado_bug.read_ledger(home)), 1)
+
+    def test_fresh_lock_times_out(self):
+        home = ado_bug.bug_filer_home()
+        (home / "filed.md.lock").write_text("")
+        with self.assertRaises(TimeoutError):
+            ado_bug.upsert_entry(home, entry(1), timeout=0.3, stale_after=60)
+
+    def test_write_failure_leaves_old_ledger(self):
+        home = ado_bug.bug_filer_home()
+        ado_bug.upsert_entry(home, entry(1))
+        before = (home / "filed.md").read_bytes()
+        (home / "filed.md.tmp").mkdir()
+        with self.assertRaises(OSError):
+            ado_bug.upsert_entry(home, entry(2))
+        self.assertEqual((home / "filed.md").read_bytes(), before)
+        self.assertFalse((home / "filed.md.lock").exists())
+
+
 class FakeResponse:
     def __init__(self, status, payload, content_type):
         self.status = status

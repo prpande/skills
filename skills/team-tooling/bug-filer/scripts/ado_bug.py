@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import datetime
 import json
 import os
 import pathlib
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -276,6 +278,88 @@ def bug_filer_home() -> pathlib.Path:
     home = pathlib.Path(os.environ.get("BUG_FILER_HOME") or pathlib.Path.home() / ".claude" / "bug-filer")
     home.mkdir(parents=True, exist_ok=True)
     return home
+
+
+LEDGER_COLUMNS = ("org", "project", "id", "kind", "area", "pbi", "filed", "state", "comments", "assigned",
+                  "checked", "note")
+LEDGER_FILE = "filed.md"
+CELL_SPLIT = re.compile(r"(?<!\\)\|")
+
+
+@contextlib.contextmanager
+def ledger_lock(home: pathlib.Path, timeout: float = 30, stale_after: float = 120):
+    lock = home / (LEDGER_FILE + ".lock")
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.stat(lock).st_mtime > stale_after:
+                    os.remove(lock)
+                    continue
+            except FileNotFoundError:
+                continue
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"ledger lock held: {lock}") from None
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(lock)
+
+
+def _cell(value) -> str:
+    return " ".join(str(value if value is not None else "").split()).replace("|", "\\|")
+
+
+def read_ledger(home: pathlib.Path) -> list[dict]:
+    path = home / LEDGER_FILE
+    if not path.exists():
+        return []
+    entries = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("|") or line.startswith("|---") or line.startswith("| org |"):
+            continue
+        cells = [c.strip().replace("\\|", "|") for c in CELL_SPLIT.split(line.strip())[1:-1]]
+        entries.append(dict(zip(LEDGER_COLUMNS, cells + [""] * (len(LEDGER_COLUMNS) - len(cells)))))
+    return entries
+
+
+def write_ledger(home: pathlib.Path, entries: list[dict]) -> None:
+    lines = ["# bug-filer ledger", "", "| " + " | ".join(LEDGER_COLUMNS) + " |",
+             "|" + "---|" * len(LEDGER_COLUMNS)]
+    lines += ["| " + " | ".join(_cell(e.get(c)) for c in LEDGER_COLUMNS) + " |" for e in entries]
+    temp = home / (LEDGER_FILE + ".tmp")
+    with open(temp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(temp, home / LEDGER_FILE)
+
+
+def _stringify(entry: dict) -> dict:
+    return {k: "" if v is None else str(v) for k, v in entry.items()}
+
+
+def _ledger_key(entry: dict) -> tuple[str, str, str]:
+    return (str(entry["org"]).lower(), str(entry["project"]).lower(), str(entry["id"]))
+
+
+def upsert_entry(home: pathlib.Path, entry: dict, *, only_if_absent: bool = False,
+                 timeout: float = 30, stale_after: float = 120) -> None:
+    with ledger_lock(home, timeout=timeout, stale_after=stale_after):
+        entries = read_ledger(home)
+        key = _ledger_key(entry)
+        for index, existing in enumerate(entries):
+            if _ledger_key(existing) == key:
+                if not only_if_absent:
+                    entries[index] = {**existing, **_stringify(entry)}
+                    write_ledger(home, entries)
+                return
+        entries.append(_stringify(entry))
+        write_ledger(home, entries)
 
 
 def load_config(home: pathlib.Path) -> dict:
