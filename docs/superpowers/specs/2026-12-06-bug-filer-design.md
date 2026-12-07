@@ -99,6 +99,7 @@ Decisions praty made, with the alternatives he turned down:
 | Follow-up | Ledger plus on-demand `status` | Record only; scheduled watch |
 | Dedupe | Wide search, choice at the gate | Area-only title search; auto-comment on a clear match |
 | Name | `bug-filer`, generic | `cross-domain-bug`, other-team only |
+| Security findings | File in the area as usual with a `security` tag; Slack ask names no mechanism | Stop for a separate security reporting route; no special handling |
 
 ## 5. The flow
 
@@ -185,6 +186,10 @@ into the gate message.
   `AB#` in the branch's PR title or commits, the effort's `.docs`, or the
   conversation); when none is found the gate says "no PBI" and praty can
   supply one. The link goes in the same json-patch as the create.
+- Security findings (an auth, permission, or data-exposure gap) follow
+  the owning teams' own practice: filed in the area like any bug, plus a
+  `security` tag, Severity 2 when the gap is exploitable. The gate labels
+  the draft as a security finding.
 - Humanizer pass on the ReproSteps prose, then `ado_bug.py lint`.
 
 ### 5.6 Owner branch
@@ -240,6 +245,11 @@ take a look?" in praty's voice), drafted with `human-reply` (Slack), then
 found one, else a new post in the team channel addressed to the subteam
 handle (no handle when none was found). Sent to the outbox as two messages:
 a header (thread link or channel name, who to tag) and the plain draft.
+
+For a security finding the ask stays vague: "possible security issue, could
+you take a look?" plus the link, with no mechanism, endpoint, or exploit
+step. The detail lives only in the bug, where ADO permissions apply; the
+channel is the wider audience.
 
 ### 5.10 Record and status
 
