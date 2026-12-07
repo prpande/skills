@@ -41,8 +41,9 @@ Run `recent` for each candidate area:
 python "$HOME/.claude/skills/bug-filer/scripts/ado_bug.py" recent --org <org> --project <project> --area "<area>"
 ```
 
-It lists Bugs created in the area in the last 90 days, minus those created
-by integration accounts or carrying customer-case tags. Those exclusions
+It lists Bugs created in the area in the last 90 days, newest first, minus
+those created by integration accounts or carrying customer-case tags. Output
+is `{"bugs": [...], "left_out": n}`, capped at 25 bugs (`--limit`). Those exclusions
 live in `config.json` in the ledger home (`$BUG_FILER_HOME`, default
 `~/.claude/bug-filer/`):
 

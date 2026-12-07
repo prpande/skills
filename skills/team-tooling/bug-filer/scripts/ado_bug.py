@@ -214,6 +214,11 @@ API_VERSIONS = {"workitems": "7.1", "wiql": "7.1", "states": "7.1", "iterations"
 ADO_HOST = "https://dev.azure.com"
 BATCH_LIMIT = 200
 COMMENT_PAGE_SIZE = 200
+EXCERPT_CHARS = 300
+LIST_LIMIT = 25
+STATUS_LINE_CHARS = 120
+CLOSED_WINDOW_DAYS = 180
+REQUEST_TIMEOUT_SECONDS = 60
 CLOSED_CATEGORIES = ("Completed", "Removed")
 AUTH_FAILED = "ADO auth failed (HTTP {status}); check AZURE_DEVOPS_EXT_PAT"
 _OPENER = None
@@ -274,7 +279,7 @@ class AdoClient:
             headers["Content-Type"] = content_type
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            response = self._open(req, timeout=60)
+            response = self._open(req, timeout=REQUEST_TIMEOUT_SECONDS)
             raw = response.read()
         except urllib.error.HTTPError as e:
             raise AdoError(e.code, _http_error_message(e, method, path)) from None
@@ -532,7 +537,7 @@ def summarize(item: dict) -> dict:
         "tags": _tags(fields),
         "parent": parent,
         "related": [_relation_id(r) for r in relations if r.get("rel") == RELATED],
-        "repro_excerpt": parse_html(fields.get("Microsoft.VSTS.TCM.ReproSteps") or "").text[:600],
+        "repro_excerpt": parse_html(fields.get("Microsoft.VSTS.TCM.ReproSteps") or "").text[:EXCERPT_CHARS],
     }
 
 
@@ -549,13 +554,13 @@ def _date(value: str | None) -> datetime.date | None:
 
 
 def state_category(state: str | None, categories: dict[str, str]) -> str:
-    # Old items keep state names the Bug type no longer lists, or in other casing; treat those as closed.
+    # State names the Bug type no longer lists count as Removed; casing is ignored.
     lowered = {name.lower(): category for name, category in categories.items()}
     return lowered.get((state or "").lower(), "Removed")
 
 
 def split_dupes(items: list[dict], categories: dict, today: datetime.date,
-                closed_window_days: int = 180) -> dict:
+                closed_window_days: int = CLOSED_WINDOW_DAYS) -> dict:
     result = {"open": [], "closed": []}
     for item in items:
         fields = item.get("fields", {})
@@ -699,6 +704,18 @@ def _print_json(value) -> None:
     print(json.dumps(value, indent=2, ensure_ascii=False))
 
 
+def _print_compact(value) -> None:
+    print(json.dumps(value, separators=(",", ":"), ensure_ascii=False))
+
+
+def _newest_first(summaries: list[dict]) -> list[dict]:
+    return sorted(summaries, key=lambda s: s["created"] or "", reverse=True)
+
+
+def _in_area_first(summaries: list[dict]) -> list[dict]:
+    return sorted(_newest_first(summaries), key=lambda s: not s["in_area"])
+
+
 def cmd_get(args) -> int:
     client = make_client(args.org, args.project)
     items = get_items(client, [args.id])
@@ -717,7 +734,8 @@ def cmd_recent(args) -> int:
              f"AND [System.CreatedDate] >= @today-{int(args.days)} "
              "ORDER BY [System.CreatedDate] DESC")
     items = get_items(client, run_wiql(client, query))
-    _print_json([summarize(i) for i in items if not is_excluded(i, config)])
+    bugs = _newest_first([summarize(i) for i in items if not is_excluded(i, config)])
+    _print_compact({"bugs": bugs[:args.limit], "left_out": max(len(bugs) - args.limit, 0)})
     return 0
 
 
@@ -736,9 +754,11 @@ def cmd_dupes(args) -> int:
              "AND [System.WorkItemType] = 'Bug' AND (" + " OR ".join(clauses) + ")")
     items = get_items(client, run_wiql(client, query))
     split = split_dupes(items, state_categories(client), datetime.date.today())
-    _print_json({kind: [summarize(i) | {"in_area": _under(args.area, i["fields"].get("System.AreaPath")),
-                                        "customer_reported": is_excluded(i, config)}
-                        for i in found] for kind, found in split.items()})
+    ordered = {kind: _in_area_first([summarize(i) | {"in_area": _under(args.area, i["fields"].get("System.AreaPath")),
+                                                     "customer_reported": is_excluded(i, config)}
+                                     for i in found]) for kind, found in split.items()}
+    _print_compact({kind: ordered[kind][:args.limit] for kind in ordered}
+                   | {"left_out": {kind: max(len(ordered[kind]) - args.limit, 0) for kind in ordered}})
     return 0
 
 
@@ -984,7 +1004,7 @@ def _first_line(html: str) -> str:
     for piece in BLOCK_BREAK.split(html):
         text = parse_html(piece).text.strip()
         if text:
-            return text[:120]
+            return text[:STATUS_LINE_CHARS]
     return ""
 
 
@@ -1060,6 +1080,13 @@ def cmd_status(args) -> int:
     return 0 if all(results) else 5
 
 
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
+
+
 def _add_target(p: argparse.ArgumentParser) -> None:
     p.add_argument("--org", required=True)
     p.add_argument("--project", required=True)
@@ -1083,6 +1110,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_target(p)
     p.add_argument("--area", required=True)
     p.add_argument("--days", type=int, default=90)
+    p.add_argument("--limit", type=_positive_int, default=LIST_LIMIT)
     p.set_defaults(func=cmd_recent)
 
     p = sub.add_parser("dupes", help="open and recently closed bugs matching symbols or a tag")
@@ -1090,6 +1118,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--term", action="append", default=[])
     p.add_argument("--tag", action="append", default=[])
     p.add_argument("--area")
+    p.add_argument("--limit", type=_positive_int, default=LIST_LIMIT)
     p.set_defaults(func=cmd_dupes)
 
     p = sub.add_parser("iteration", help="a team's current iteration")

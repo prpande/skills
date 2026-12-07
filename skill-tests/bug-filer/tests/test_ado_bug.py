@@ -110,6 +110,12 @@ class LintTests(unittest.TestCase):
         result = ado_bug.lint(body(extra=f'<a href="https://fn.example/api/run?code={key}">log</a>'))
         self.assertTrue(any("code" in e for e in result.errors), result.errors)
 
+    def test_credential_value_under_harmless_name_is_error(self):
+        key = "aB3+dE5fG7hJ9kL1mN3pQ5rS7tV9wX1yZ3bC5dF7gH9j=="
+        errors = ado_bug.lint(prose(f'<a href="https://fn.example/api/run?q={key}">log</a>')).errors
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("'q'", errors[0])
+
     def test_guid_and_long_token_in_prose_are_flags_not_errors(self):
         token = "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE"
         self.assertEqual(len(token), 32)
@@ -140,7 +146,7 @@ class LintTests(unittest.TestCase):
     def test_lint_cli_survives_cp1252_stdout(self):
         with tempfile.TemporaryDirectory() as tmp:
             f = pathlib.Path(tmp) / "body.html"
-            f.write_text(prose("café — slow"), encoding="utf-8")
+            f.write_text(prose("slow — retry → fail"), encoding="utf-8")
             run = subprocess.run([sys.executable, str(SCRIPT), "lint", "--file", str(f)],
                                  env={**os.environ, "PYTHONIOENCODING": "cp1252"},
                                  capture_output=True)
@@ -535,6 +541,14 @@ class FakeResponse:
         return self._body
 
 
+class SequencedPayload:
+    def __init__(self, queue):
+        self.queue = queue
+
+    def next(self):
+        return self.queue.pop(0) if len(self.queue) > 1 else self.queue[0]
+
+
 class FakeAdo:
     """Opener stand-in: routes (method, url regex) to canned responses and records requests."""
 
@@ -546,6 +560,12 @@ class FakeAdo:
         self.routes.append((method, re.compile(pattern), status, payload if payload is not None else {}, content_type))
         return self
 
+    def on_sequence(self, method, pattern, payloads):
+        queue = list(payloads)
+        self.routes.append((method, re.compile(pattern), 200, SequencedPayload(queue),
+                            "application/json; charset=utf-8"))
+        return self
+
     def __call__(self, req, timeout=None):
         body = json.loads(req.data) if req.data else None
         self.requests.append({"method": req.get_method(), "url": req.full_url,
@@ -554,6 +574,8 @@ class FakeAdo:
             if method == req.get_method() and pattern.search(req.full_url):
                 if isinstance(payload, BaseException):
                     raise payload
+                if isinstance(payload, SequencedPayload):
+                    payload = payload.next()
                 response = FakeResponse(status, payload, content_type)
                 if status >= 300:
                     raise urllib.error.HTTPError(req.full_url, status, "err", {}, io.BytesIO(response.read()))
@@ -879,16 +901,29 @@ class WriteCommandTests(AdoTestCase):
     def test_update_fixes_mismatch_entry(self):
         ado_bug.upsert_entry(self.home, entry(501, kind="verify-mismatch", note="title: expected x"))
         d = draft(created_id=501)
-        self.fake.on("GET", r"/wit/workitems\?", {"value": [readback(draft(), **{"System.Title": "old"})]})
+        self.fake.on_sequence("GET", r"/wit/workitems\?", [
+            {"value": [readback(draft(), **{"System.Title": "old"})]},
+            {"value": [readback(draft())]}])
         self.fake.on("PATCH", r"/wit/workitems/501\?", {"id": 501})
         path = self.write_draft(d)
-        self.fake.on("GET", r"/wit/workitems\?", {"value": [readback(draft())]})
         code, _, _ = self.run_main("update", *ORG, "--id", "501", "--draft", str(path))
         self.assertEqual(code, 0)
         patch = [r for r in self.fake.requests if r["method"] == "PATCH"][0]
         self.assertIn({"op": "replace", "path": "/fields/System.Title", "value": d["title"]}, patch["body"])
         e = ado_bug.read_ledger(self.home)[0]
         self.assertEqual((e["kind"], e["note"]), ("filed", ""))
+
+    def test_create_readback_diff_per_field_exits_4(self):
+        cases = {"area": {"System.AreaPath": "Widgets\\Orders"},
+                 "iteration": {"System.IterationPath": "Widgets\\Sprint 9"},
+                 "tags": {"System.Tags": "LedgerClient"}}
+        for key, override in cases.items():
+            with self.subTest(key=key):
+                self.fake.routes.clear()
+                self.route_create(stored=readback(draft(), **override))
+                code, _, err = self.run_main("create", *ORG, "--draft", str(self.write_draft()))
+                self.assertEqual(code, 4)
+                self.assertRegex(err, rf"MISMATCH: {key}:")
 
     def test_comment_ledgers_once_and_adds_related(self):
         html_file = self.home / "comment.html"
@@ -1248,7 +1283,7 @@ class ReadCommandTests(AdoTestCase):
         self.fake.on("GET", r"/wit/workitems\?", {"value": [item(1), None, None]})
         code, out, err = self.run_main("recent", *ORG, "--area", "Widgets\\Payments")
         self.assertEqual(code, 0)
-        self.assertEqual([r["id"] for r in json.loads(out)], [1])
+        self.assertEqual([r["id"] for r in json.loads(out)["bugs"]], [1])
         self.assertIn("2 work items could not be read and were left out", err)
 
     def test_recent_query_and_exclusions(self):
@@ -1262,7 +1297,91 @@ class ReadCommandTests(AdoTestCase):
         for part in ("[System.TeamProject] = @project", "[System.AreaPath] UNDER",
                      "[System.WorkItemType] = 'Bug'", "[System.CreatedDate] >= @today-90"):
             self.assertIn(part, query)
-        self.assertEqual([r["id"] for r in json.loads(out)], [1])
+        self.assertEqual([r["id"] for r in json.loads(out)["bugs"]], [1])
+
+    def test_recent_prints_newest_first_capped_with_left_out_count(self):
+        self.write_config()
+        ids = list(range(1, 6))
+        self.fake.on("POST", r"/wit/wiql", {"workItems": [{"id": i} for i in ids]})
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [
+            item(i, created=f"2026-11-0{i}T10:00:00Z") for i in ids]})
+        code, out, _ = self.run_main("recent", *ORG, "--area", "Widgets\\Payments", "--limit", "3")
+        self.assertEqual(code, 0)
+        result = json.loads(out)
+        self.assertEqual([r["id"] for r in result["bugs"]], [5, 4, 3])
+        self.assertEqual(result["left_out"], 2)
+
+    def test_dupes_orders_in_area_then_newest_and_reports_left_out(self):
+        self.write_config()
+        self.fake.on("POST", r"/wit/wiql", {"workItems": [{"id": i} for i in range(1, 6)]})
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [
+            item(1, area="Widgets\\Orders", created="2026-11-30T10:00:00Z"),
+            item(2, created="2026-11-01T10:00:00Z"),
+            item(3, created="2026-11-10T10:00:00Z"),
+            item(4, area="Widgets\\Orders", created="2026-11-05T10:00:00Z"),
+            item(5, created="2026-10-01T10:00:00Z")]})
+        code, out, _ = self.run_main("dupes", *ORG, "--term", "ShouldRetry", "--area", "Widgets\\Payments",
+                                     "--limit", "3")
+        self.assertEqual(code, 0)
+        result = json.loads(out)
+        self.assertEqual([r["id"] for r in result["open"]], [3, 2, 5])
+        self.assertEqual(result["left_out"], {"open": 2, "closed": 0})
+
+    def test_dupes_and_recent_default_limit_is_25(self):
+        self.write_config()
+        ids = list(range(1, 31))
+        self.fake.on("POST", r"/wit/wiql", {"workItems": [{"id": i} for i in ids]})
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(i) for i in ids]})
+        _, out, _ = self.run_main("dupes", *ORG, "--term", "ShouldRetry")
+        self.assertEqual((len(json.loads(out)["open"]), json.loads(out)["left_out"]["open"]), (25, 5))
+        _, out, _ = self.run_main("recent", *ORG, "--area", "Widgets\\Payments")
+        self.assertEqual((len(json.loads(out)["bugs"]), json.loads(out)["left_out"]), (25, 5))
+
+    def test_read_output_is_compact_with_300_char_excerpt(self):
+        self.write_config()
+        self.fake.on("POST", r"/wit/wiql", {"workItems": [{"id": 1}]})
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(1, title="caf\u00e9", repro="<p>" + "x" * 500 + "</p>")]})
+        _, out, _ = self.run_main("recent", *ORG, "--area", "Widgets\\Payments")
+        self.assertEqual(len(out.strip().splitlines()), 1)
+        self.assertNotIn(", ", out)
+        self.assertIn("caf\u00e9", out)
+        self.assertEqual(len(json.loads(out)["bugs"][0]["repro_excerpt"]), 300)
+
+    def test_recent_days_flag_sets_window(self):
+        self.write_config()
+        self.fake.on("POST", r"/wit/wiql", {"workItems": []})
+        self.run_main("recent", *ORG, "--area", "Widgets\\Payments", "--days", "30")
+        self.assertIn("[System.CreatedDate] >= @today-30", self.fake.wiql()[0])
+
+    def test_dupes_without_term_or_tag_exits_2_and_sends_nothing(self):
+        self.write_config()
+        code, _, err = self.run_main("dupes", *ORG)
+        self.assertEqual(code, 2)
+        self.assertIn("--term", err)
+        self.assertEqual(self.fake.requests, [])
+
+    def test_limit_below_one_is_a_usage_error(self):
+        self.write_config()
+        for command in (("dupes", *ORG, "--term", "retry"), ("recent", *ORG, "--area", "Contoso")):
+            for limit in ("0", "-3"):
+                with self.subTest(command=command[0], limit=limit), self.assertRaises(SystemExit) as raised:
+                    self.run_main(*command, "--limit", limit)
+                self.assertEqual(raised.exception.code, 2)
+        self.assertEqual(self.fake.requests, [])
+
+    def test_get_missing_id_exits_1(self):
+        self.fake.on("GET", r"/wit/workitems\?", {"value": []})
+        code, _, err = self.run_main("get", *ORG, "--id", "7")
+        self.assertEqual(code, 1)
+        self.assertIn("7 not found", err)
+
+    def test_iteration_empty_list_exits_1(self):
+        self.fake.on("GET", r"/teamsettings/iterations", {"value": []})
+        code, _, err = self.run_main("iteration", *ORG, "--team", "Payments")
+        self.assertEqual(code, 1)
+        self.assertIn("no current iteration", err)
 
     def test_recent_missing_config_exits_3(self):
         code, _, err = self.run_main("recent", *ORG, "--area", "Widgets\\Payments")
@@ -1274,7 +1393,7 @@ class ReadCommandTests(AdoTestCase):
         self.write_config()
         self.fake.on("POST", r"/wit/wiql", {"workItems": []})
         code, out, _ = self.run_main("recent", *ORG, "--area", "Widgets\\Payments")
-        self.assertEqual((code, json.loads(out)), (0, []))
+        self.assertEqual((code, json.loads(out)), (0, {"bugs": [], "left_out": 0}))
 
     def test_dupes_split_and_in_area(self):
         self.write_config()

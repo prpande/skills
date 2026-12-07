@@ -57,9 +57,9 @@ it, or pass it on a command line.
 | Subcommand | Use | Exit codes |
 |---|---|---|
 | `lint --file F [--comment]` | check ReproSteps HTML, or a comment body | 0 clean or flags only, 1 errors |
-| `get --org O --project P --id N` | one item as JSON | 0, 5 |
-| `recent --org O --project P --area A [--days 90]` | engineer-filed bugs in an area | 0, 3 no config |
-| `dupes --org O --project P --term T... [--tag T] [--area A]` | open and recently closed matches | 0, 3 |
+| `get --org O --project P --id N` | one item as JSON | 0, 1 not found, 5 |
+| `recent --org O --project P --area A [--days 90] [--limit 25]` | engineer-filed bugs in an area, newest first, as `{"bugs": [...], "left_out": n}` | 0, 3 no config |
+| `dupes --org O --project P --term T [--term T2 ...] [--tag T] [--area A] [--limit 25]` | open and recently closed matches, in-area then newest first, with `left_out` counts per group | 0, 2 no term or tag, 3 |
 | `iteration --org O --project P --team T` | team's current sprint | 0, 1 unknown team |
 | `create --org O --project P --draft D` | file, read back, ledger | 0, 1 refused, 4 mismatch, 6 outcome unknown |
 | `update --org O --project P --id N --draft D` | correct the bug this draft created | 0, 1 refused, 4 |
@@ -67,6 +67,8 @@ it, or pass it on a command line.
 | `status` | movement on every tracked bug | 0 |
 
 Exit 2 is a usage error or a missing PAT; 5 is an ADO HTTP or auth error.
+`recent` and `dupes` cap each list at `--limit`; a non-zero `left_out` means
+narrow the search (more specific terms, `--area`) rather than raise the limit.
 
 ## Flow
 
@@ -87,7 +89,8 @@ review, not yet reproduced".
 
 Run `dupes` with the component tag and the exact symbol names from the
 evidence (class and method names), not only title words, with `--area` set
-to the owning area. Also search the team's Slack channel for the symptom.
+to the owning area. Drop a leading `/` from a term (search `v1/orders`, not
+`/v1/orders`): Git Bash on Windows rewrites it into a file path. Also search the team's Slack channel for the symptom.
 Matches with `customer_reported: true` count as duplicates like any other.
 
 - Open match: draft a comment that adds the new evidence; `comment
