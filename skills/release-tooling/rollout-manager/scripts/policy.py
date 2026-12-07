@@ -11,7 +11,7 @@ import rollout_state
 
 HARD_AUTO_CEILING = 50
 CONDITIONS = ["approved_and_unchanged", "calibrated", "version_matches", "within_auto_ceiling",
-              "not_after_trip", "no_open_trip", "dwell_passed", "coverage_complete",
+              "not_after_trip", "not_after_off", "no_open_trip", "dwell_passed", "coverage_complete",
               "last_check_clean", "last_check_fresh", "in_step_window"]
 
 
@@ -47,8 +47,10 @@ def decide(folder, *, now_ms, live_version):
     watched_from = flip
     if flip is not None and state["steps"][-1]["how"] == "adopted" and plan.get("approved_at"):
         watched_from = max(flip, plan["approved_at"])
-    gaps = (rollout_state.gaps(state, watched_from, state["last_end"])
+    measured = {"checks": [c for c in state["checks"] if rm_common.effective_verdict(c) != "thin"]}
+    gaps = (rollout_state.gaps(measured, watched_from, state["last_end"])
             if watched_from is not None and state.get("last_end") else None)
+    dwell_since = watched_from
 
     checks = {
         "approved_and_unchanged": (bool(plan) and plan.get("plan_sha") == rm_common.file_sha(paths["plan"])
@@ -62,10 +64,12 @@ def decide(folder, *, now_ms, live_version):
                            "no trip opened since this step's flip"),
         "no_open_trip": (not rollout_state.open_trips(state),
                          [t["id"] for t in rollout_state.open_trips(state)]),
-        "dwell_passed": (flip is not None and current is not None
-                         and now_ms - flip >= _dwell_hours(config, current) * rm_common.HOUR,
-                         f"{(now_ms - flip) / rm_common.HOUR:.1f} h of {_dwell_hours(config, current) if current is not None else '?'} h"
-                         if flip is not None else "no step yet"),
+        "not_after_off": (flip is not None and state["steps"][-1]["how"] != "off",
+                          "the last step was not a flag-off" if flip is not None else "no step yet"),
+        "dwell_passed": (dwell_since is not None and current is not None
+                         and now_ms - dwell_since >= _dwell_hours(config, current) * rm_common.HOUR,
+                         f"{(now_ms - dwell_since) / rm_common.HOUR:.1f} h of {_dwell_hours(config, current) if current is not None else '?'} h"
+                         if dwell_since is not None else "no step yet"),
         "coverage_complete": (gaps == [], "no checks since the flip" if gaps is None else f"unchecked: {gaps or 'none'}"),
         "last_check_clean": (last is not None and rm_common.effective_verdict(last) == "clean",
                              f"last full-interval check: {rm_common.effective_verdict(last)}"

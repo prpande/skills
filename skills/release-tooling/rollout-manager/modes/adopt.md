@@ -31,7 +31,7 @@ observed split matches the configured percentage.
 ## 4. Record the baseline
 
 ```
-rollout_state.py init --folder <folder>
+rollout_state.py init --folder <folder>     # only when state.json does not exist yet
 rollout_state.py adopt-baseline --folder <folder> --version <live version> --new <live new-path weight> --at <audit time of the last weight change> --quote "<the user's words handing it over>"
 ```
 

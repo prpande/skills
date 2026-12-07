@@ -23,9 +23,10 @@ it exits 1.
 2. Run:
    ```
    python "<skill>/scripts/ld_step.py" step --folder <f> --to <pct> --expect-version <live version>
-     --comment "<from>% -> <to>% (<auto: policy clean | go: \"<quote>\"> <date>)" --how auto|go [--quote "<quote>"]
+     --comment "<from>% -> <to>% (<auto: policy clean | go: \"<quote>\"> <date>)" --how auto|go [--quote "<quote>"] --owner-id <owner-id>
    ```
    `ld_step.py` enforces the authority itself:
+   - it refuses unless `--owner-id` is the `owner_id` of the lease in `state.json`;
    - `auto` re-runs `policy.py` and goes only to its `next`;
    - `go` needs `--quote`;
    - both refuse when the live version differs from the last verified one.
@@ -47,8 +48,13 @@ it exits 1.
      until the user decides. The snapshot in `ld-snapshots/` shows the flag
      as it was before.
 4. Run `ld_served.py --config <f>/config.json`.
-   - Exit 1: report which contexts got what.
-   - Open a trip with `--kind served-mismatch` and push a notification.
-5. Report one line: flag, from → to, version, time Z, "verified". Push a
-   notification.
+   - **0:** served values are as expected.
+   - **1:** report which contexts got what, open a trip with
+     `--kind served-mismatch` and push a notification.
+   - **64 or 66:** the served check did not run (bad usage, or `ldcli` or the
+     evaluate call failed). Report that the served values are unchecked,
+     push a notification and open a trip with `--kind served-mismatch`.
+5. Report one line: flag, from → to, version, time Z, "verified" (add
+   "served values unchecked" or the mismatch when step 4 did not exit 0).
+   Push a notification.
 6. For a `go` step, add a row to `decisions.md` with the quote.

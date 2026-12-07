@@ -7,6 +7,8 @@ parts and writes what it decided into the check report.
 
 1. **Countable unexpected 500s on the flag path** (`role: errors`).
    - Counted: HTTP 500 on the flag path, and 401/403/404 the change could cause.
+     The example query counts all four codes; the plan narrows the list to
+     the client-visible 4xx the new path can return.
    - Not counted:
      - 499 client cancels. They are never errors, but they stay in latency.
      - 503s, network errors and timeouts. The latency rules and the wrong-host backstop cover them.
@@ -17,15 +19,20 @@ parts and writes what it decided into the check report.
      steps stop until the user re-approves.
    - **Verdict:** countable 500s at 2+ sites, or above `hard.max_rate_pct`
      (0.1%) of flag-path rows in the interval, give `hard`. Any count above
-     the gate's `threshold` (0 by default) gives a trip.
+     the gate's `threshold` (0 by default) gives a trip. No flag-path rows
+     in the interval (`n_source` empty or 0) gives `thin`, whatever `min_n` is.
 2. **Wrong-host backstop** (`role: wrong_host`). A host whose 503s or
    network errors are above half its flag-path calls, with n ≥ `min_n`,
-   gives `hard`. A wrong host fails everything.
+   gives `hard`. A wrong host fails everything. With no failing host in
+   view, an empty result or a facet at its `LIMIT` is `thin`, because a bad
+   host may sit past the limit. Rows without `value` and `n` exit 64.
 3. **Latency against a like-for-like baseline** (`role: latency`,
    `max_ratio_vs_baseline`).
    - **What is compared:** flag-path p95 in the window against the same
      sites' p95 at the same weekday and hour a week earlier, n ≥ 50 on each
      side. The threshold comes from the plan; 1.5× is the starting value.
+   - **Like-for-like:** both sides keep 499s. The baseline is restricted to
+     the control path (`newPath IS NOT TRUE`), so it is those sites' control-path p95.
    - **Site list:** it comes from the flag-path rows (`sites_field`). The
      baseline query filters to those sites through `{sites}`, run in chunks
      of 250.
@@ -38,6 +45,10 @@ parts and writes what it decided into the check report.
 4. **Volume sanity** (`role: volume`, `min_share` with `threshold_factor`).
    The flag-path share should be close to step × `version_ceiling`. A share
    far off means the split or the telemetry is wrong, and that is a trip.
+   The share is request-weighted. When buckets are whole sites, uneven
+   traffic per site can fail a correct low step (1-10%) or let one large
+   site hide sites that never switched, so pair the volume gate with a
+   `cohort` gate counting sites.
 
 ## Cohort and leak check (`role: cohort`)
 

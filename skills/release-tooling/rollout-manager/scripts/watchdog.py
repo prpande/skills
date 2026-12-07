@@ -18,6 +18,7 @@ import rollout_state
 
 DEFAULT_TASK = "rollout-manager-watchdog"
 STATE_FILE = "watchdog-state.json"
+REGISTRY_KEY = "<registry>"
 
 WINDOWS_TOAST = (
     "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
@@ -55,25 +56,42 @@ def _status(entry, now_ms):
 def check(registry, now_ms, notify):
     registry = pathlib.Path(registry)
     try:
-        rollouts = rm_common.read_json(registry / "active.json").get("rollouts", [])
-    except FileNotFoundError:
-        rollouts = []
-    try:
         memory = rm_common.read_json(registry / STATE_FILE)
     except (FileNotFoundError, ValueError):
         memory = {}
     alerts, seen = [], {}
+    try:
+        rollouts = rm_common.read_json(registry / "active.json").get("rollouts", [])
+    except FileNotFoundError:
+        rollouts = []
+    except (ValueError, AttributeError):
+        detail = "active.json is unreadable; no rollout is being watched"
+        seen = dict(memory)
+        if memory.get(REGISTRY_KEY, {}).get("status") != "stale" and notify("Rollout watchdog cannot read its registry", detail):
+            seen[REGISTRY_KEY] = {"status": "stale"}
+            alerts.append({"path": str(registry / "active.json"), "flag": "", "detail": detail})
+        if seen != memory:
+            rm_common.write_json_atomic(registry / STATE_FILE, seen)
+        return alerts
     for entry in rollouts:
-        status, detail = _status(entry, now_ms)
+        try:
+            path, flag = entry["path"], entry["flag"]
+            status, detail = _status(entry, now_ms)
+        except (KeyError, TypeError):
+            continue
         if status is None:
             continue
-        before = memory.get(entry["path"], {}).get("status", "ok")
+        before = memory.get(path, {}).get("status", "ok")
+        recorded = status
         if status == "stale" and before != "stale":
-            notify(f"Rollout unwatched: {entry['flag']}", detail)
-            alerts.append({"path": entry["path"], "flag": entry["flag"], "detail": detail})
+            if notify(f"Rollout unwatched: {flag}", detail):
+                alerts.append({"path": path, "flag": flag, "detail": detail})
+            else:
+                recorded = before
         elif status == "ok" and before == "stale":
-            notify(f"Rollout watched again: {entry['flag']}", detail)
-        seen[entry["path"]] = {"status": status}
+            if not notify(f"Rollout watched again: {flag}", detail):
+                recorded = before
+        seen[path] = {"status": recorded}
     if seen != memory:
         rm_common.write_json_atomic(registry / STATE_FILE, seen)
     return alerts
@@ -94,27 +112,41 @@ def notify_os(title, body, *, platform=sys.platform, run=subprocess.run):
         proc = run(argv, **kwargs)
         if proc.returncode != 0:
             print(f"notification failed: exit {proc.returncode}", file=sys.stderr)
+            return False
+        return True
     except Exception as error:  # noqa: BLE001 - a broken notifier must not stop the watchdog
         print(f"notification failed: {error}", file=sys.stderr)
+        return False
 
 
-def install(*, platform=sys.platform, run=subprocess.run, python_exe=sys.executable,
+_SCHTASKS_KWARGS = {"capture_output": True, "stdin": subprocess.DEVNULL, "text": True, "errors": "replace"}
+
+
+def _scheduler_result(action, proc):
+    if proc.returncode == 0:
+        return 0
+    output = " ".join(f"{proc.stdout or ''} {proc.stderr or ''}".split())
+    print(f"watchdog {action} failed: schtasks exit {proc.returncode}: {output}", file=sys.stderr)
+    return 1
+
+
+def install(*,platform=sys.platform, run=subprocess.run, python_exe=sys.executable,
             script_path=__file__, task_name=DEFAULT_TASK):
     if platform != "win32":
         print(f"Add this line with `crontab -e`:\n*/15 * * * * {python_exe} {script_path} check")
         return 0
     pythonw = pathlib.PureWindowsPath(python_exe).with_name("pythonw.exe")
     proc = run(["schtasks", "/Create", "/F", "/SC", "MINUTE", "/MO", "15", "/TN", task_name,
-                "/TR", f'"{pythonw}" "{script_path}" check'], capture_output=True, text=True)
-    return 0 if proc.returncode == 0 else 1
+                "/TR", f'"{pythonw}" "{script_path}" check'], **_SCHTASKS_KWARGS)
+    return _scheduler_result("install", proc)
 
 
 def uninstall(*, platform=sys.platform, run=subprocess.run, task_name=DEFAULT_TASK):
     if platform != "win32":
         print("Remove the rollout-manager watchdog line with `crontab -e`.")
         return 0
-    proc = run(["schtasks", "/Delete", "/F", "/TN", task_name], capture_output=True, text=True)
-    return 0 if proc.returncode == 0 else 1
+    proc = run(["schtasks", "/Delete", "/F", "/TN", task_name], **_SCHTASKS_KWARGS)
+    return _scheduler_result("uninstall", proc)
 
 
 def main(argv=None, *, run=subprocess.run, notify=None, now=rm_common.now_ms, env=os.environ):

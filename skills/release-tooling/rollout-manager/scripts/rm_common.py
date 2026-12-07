@@ -19,6 +19,7 @@ REPLACE_SLEEP = 0.2
 HOUR = 3_600_000
 DAY = 24 * HOUR
 FULL = 100000
+CLI_SUFFIXES = {"", ".exe"}
 
 
 class UsageError(Exception):
@@ -85,13 +86,15 @@ def state_lock(path, *, sleep=time.sleep):
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
-        except FileExistsError:
+        except (FileExistsError, PermissionError):
             try:
                 if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
                     lock.unlink()
                     continue
             except FileNotFoundError:
                 continue
+            except PermissionError:
+                pass
             if time.monotonic() >= deadline:
                 raise Locked(f"{path} is locked by another process ({lock})") from None
             sleep(0.05)
@@ -102,7 +105,7 @@ def state_lock(path, *, sleep=time.sleep):
     finally:
         try:
             lock.unlink()
-        except FileNotFoundError:
+        except OSError:
             pass
 
 
@@ -167,7 +170,10 @@ def cadence_hours(config, pct):
     pct = 0 if pct is None else pct
     for band in config["cadence"]:
         if pct <= band["max_pct"]:
-            return band["hours"]
+            hours = band["hours"]
+            if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not hours > 0:
+                raise UsageError(f"cadence band up to {band['max_pct']}% needs hours above 0, got {hours!r}")
+            return hours
     raise UsageError(f"no cadence band covers {pct}%")
 
 
@@ -187,6 +193,9 @@ def find_cli(name, which=shutil.which):
     path = which(name)
     if not path:
         raise Unavailable(f"{name} CLI not found on PATH")
+    if pathlib.Path(path).suffix.lower() not in CLI_SUFFIXES:
+        raise Unavailable(f"{name} resolves to {path}; .cmd and .bat shims mangle JSON arguments, "
+                          "install a native executable")
     return path
 
 

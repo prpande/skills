@@ -14,8 +14,9 @@ named), print one block:
 - **Last check:** its window and verdict, and the session verdict when there
   is one.
 - **Open trips.**
-- **Unchecked time since the flip:** the gaps from checks, plus the
-  `uncovered` entries. Write "none" when there are none.
+- **Unchecked time since the flip:** the intervals in the `coverage_complete`
+  detail from `policy.py`. Mark each one that matches an `uncovered` entry
+  with its `why`. Write "none" when there are none.
 - **Lease:** the owner name and the heartbeat's age. A heartbeat older than
   two check intervals is called out as **stale: nobody is checking this
   rollout**.

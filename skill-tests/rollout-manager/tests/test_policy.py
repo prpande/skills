@@ -80,7 +80,8 @@ class PolicyTests(unittest.TestCase):
                  "resolved_at": None, "resolution": None})), NOW, 7),
             "dwell_passed": (lambda: self.make(step=25), NOW, 7),
             "coverage_complete": (lambda: self.make(state_change=drop_middle), NOW, 7),
-            "last_check_clean": (lambda: self.make(state_change=lambda s: s["checks"][-1].update(verdict="thin")),
+            "not_after_off": (lambda: self.make(state_change=lambda s: s["steps"][-1].update(how="off")), NOW, 7),
+            "last_check_clean": (lambda: self.make(state_change=lambda s: s["checks"][-1].update(verdict="trip")),
                                  NOW, 7),
             "last_check_fresh": (lambda: self.make(state_change=stale), NOW, 7),
             "in_step_window": (lambda: self.make(), NOW + 2 * H, 7),
@@ -113,6 +114,31 @@ class PolicyTests(unittest.TestCase):
 
         decision = policy.decide(self.make(state_change=adopted_long_ago), now_ms=NOW, live_version=7)
         self.assertNotIn("coverage_complete", self.failing(decision))
+
+    def test_adopted_rung_dwell_counts_from_approval(self):
+        def adopted_unwatched(state):
+            state["steps"] = [{"from": None, "to": 10, "version": 7, "at": FLIP - 20 * 24 * H,
+                               "how": "adopted", "quote": "take over"}]
+            state["plan"]["approved_at"] = NOW - H
+
+        decision = policy.decide(self.make(state_change=adopted_unwatched), now_ms=NOW, live_version=7)
+        self.assertIn("dwell_passed", self.failing(decision))
+
+    def test_thin_windows_are_not_coverage(self):
+        def mostly_thin(state):
+            for check in state["checks"][:-1]:
+                check["verdict"] = "thin"
+
+        decision = policy.decide(self.make(state_change=mostly_thin), now_ms=NOW, live_version=7)
+        self.assertFalse(decision["allowed"])
+        self.assertEqual(self.failing(decision), ["coverage_complete"])
+
+    def test_no_automatic_step_right_after_off(self):
+        def after_off(state):
+            state["steps"][-1]["how"] = "off"
+
+        decision = policy.decide(self.make(state_change=after_off), now_ms=NOW, live_version=7)
+        self.assertEqual(self.failing(decision), ["not_after_off"])
 
     def test_session_verdict_counts_for_last_check(self):
         def downgrade(state):
@@ -155,13 +181,21 @@ class PolicyTests(unittest.TestCase):
 
     def test_main_exit_codes(self):
         folder = self.make()
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(policy.main(["--folder", str(folder), "--now", str(NOW), "--live-version", "7"]), 0)
-            self.assertEqual(policy.main(["--folder", str(folder), "--now", str(NOW), "--live-version", "8"]), 1)
-            self.assertEqual(policy.main(["--folder", str(pathlib.Path(self.tmp.name) / "none"),
-                                          "--now", str(NOW), "--live-version", "8"]), 64)
-        self.assertTrue(json.loads(out.getvalue().split("\n}\n")[0] + "\n}")["allowed"])
+        missing = str(pathlib.Path(self.tmp.name) / "none")
+
+        def run(folder_arg, version):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = policy.main(["--folder", folder_arg, "--now", str(NOW), "--live-version", str(version)])
+            return code, out.getvalue()
+
+        code, out = run(str(folder), 7)
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["allowed"])
+        code, out = run(str(folder), 8)
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(out)["allowed"])
+        self.assertEqual(run(missing, 8)[0], 64)
 
 
 if __name__ == "__main__":

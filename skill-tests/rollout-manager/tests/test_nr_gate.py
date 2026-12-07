@@ -214,6 +214,13 @@ class HardTests(unittest.TestCase):
         self.assertIn("AND NOT (error.message LIKE '%down%')", main_query)
         self.assertEqual(result["excluded"], [{"reason": "downstream outage", "count": 7}])
 
+    def test_exclusions_without_placeholder_is_usage_error(self):
+        cfg = config(exclusions=[{"where": "a = 1", "reason": "r", "evidence": "e"}])
+        gate = self.gate()
+        gate["source"]["query"] = self.FACET.replace("{exclusions} ", "")
+        with self.assertRaises(rm_common.UsageError):
+            evaluate(gate, self.rows({"s1": 1}), cfg=cfg)
+
     def test_wrong_host_hard(self):
         gate = {"name": "host", "role": "wrong_host", "min_n": 20, "account": "main",
                 "source": {"kind": "facet",
@@ -226,6 +233,28 @@ class HardTests(unittest.TestCase):
         self.assertEqual(result["result"], "thin")
         result, _ = evaluate(gate, lambda q, s, u: [{"facet": "h1", "value": 1, "n": 100}])
         self.assertEqual(result["result"], "pass")
+
+    def test_wrong_host_capped_or_empty_is_thin_and_missing_n_is_usage_error(self):
+        gate = {"name": "host", "role": "wrong_host", "min_n": 20, "account": "main",
+                "source": {"kind": "facet",
+                           "query": "SELECT filter(count(*), WHERE bad) AS value, count(*) AS n FROM T "
+                                    "FACET host LIMIT 50 SINCE {since} UNTIL {until}"}}
+        healthy = lambda q, s, u: [{"facet": f"h{i}", "value": 0, "n": 100} for i in range(50)]  # noqa: E731
+        result, _ = evaluate(gate, healthy)
+        self.assertEqual(result["result"], "thin")
+        self.assertFalse(result["hard"])
+        self.assertEqual(evaluate(gate, lambda q, s, u: [])[0]["result"], "thin")
+        with self.assertRaises(rm_common.UsageError):
+            evaluate(gate, lambda q, s, u: [{"facet": "h1", "value": 90}])
+
+    def test_errors_empty_n_source_is_thin_even_with_min_n_zero(self):
+        gate = self.gate()
+        for total_rows in ([], [{"value": 0}]):
+            def rows(q, s, u, total_rows=total_rows):
+                return [] if "status = 500" in q else total_rows
+            result, _ = evaluate(gate, rows)
+            self.assertEqual(result["result"], "thin")
+            self.assertFalse(result["hard"])
 
 
 class VerdictAndMainTests(unittest.TestCase):
@@ -252,12 +281,73 @@ class VerdictAndMainTests(unittest.TestCase):
         second = dict(first, name="b", source={"kind": "aggregate", "query": AGG.replace("WHERE q", "WHERE second")})
         return config(gates=[first, second])
 
-    def test_cli_error_mid_run_exits_66_not_clean(self):
+    def test_cli_error_mid_run_is_thin_not_clean(self):
         nr = fakes.FakeNr(lambda q, s, u: [{"value": 1, "n": 10}])
         nr.fail_on = "WHERE second"
         code, out = self.run_main(self.two_gates(), nr)
+        self.assertEqual(code, 3)
+        self.assertEqual(json.loads(out)["verdict"], "thin")
+
+    def test_every_gate_unavailable_exits_66(self):
+        nr = fakes.FakeNr(lambda q, s, u: [{"value": 1, "n": 10}])
+        nr.fail_on = "FROM T"
+        code, out = self.run_main(self.two_gates(), nr)
         self.assertEqual(code, 66)
-        self.assertNotIn('"clean"', out)
+        self.assertEqual(out, "")
+
+    def test_hard_gate_wins_over_later_unavailable_gate(self):
+        errors = HardTests().gate()
+        later = dict(self.two_gates()["gates"][0], name="late",
+                     source={"kind": "aggregate", "query": AGG.replace("WHERE q", "WHERE late")})
+        nr = fakes.FakeNr(lambda q, s, u: [{"facet": "s1", "value": 1}, {"facet": "s2", "value": 1}]
+                          if "status = 500" in q else [{"value": 1000}])
+        nr.fail_on = "WHERE late"
+        code, out = self.run_main(config(gates=[errors, later]), nr)
+        self.assertEqual(code, 2)
+        self.assertEqual(json.loads(out)["verdict"], "hard")
+
+    def test_rejected_query_is_usage_error_not_unavailable(self):
+        def bad(argv, **kwargs):
+            return fakes.done("", 1, "NRQL Syntax Error: Error at line 1 position 20, unexpected ')'")
+        with self.assertRaises(rm_common.UsageError):
+            nr_gate.nrql("0", "q", run=bad, cli="newrelic")
+
+    def test_oserror_is_unavailable(self):
+        def broken(argv, **kwargs):
+            raise PermissionError("denied")
+        with self.assertRaises(rm_common.Unavailable):
+            nr_gate.nrql("0", "q", run=broken, cli="newrelic")
+
+    def test_config_missing_key_exits_64(self):
+        cfg = self.two_gates()
+        del cfg["newrelic"]
+        code, _ = self.run_main(cfg, fakes.FakeNr(lambda q, s, u: []))
+        self.assertEqual(code, 64)
+
+    def test_gate_without_threshold_exits_64(self):
+        cfg = self.two_gates()
+        del cfg["gates"][0]["threshold"]
+        code, _ = self.run_main(cfg, fakes.FakeNr(lambda q, s, u: [{"value": 1, "n": 10}]))
+        self.assertEqual(code, 64)
+
+    def test_bad_arguments_exit_64(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                nr_gate.main(["--config", "c.json", "--since", "1.5", "--until", "2", "--step", "10"])
+        self.assertEqual(caught.exception.code, 64)
+
+    def test_zero_n_rate_gate_is_thin_not_a_crash(self):
+        gate = RuleTests().agg_gate("max_rate", 5, min_n=0)
+        result, _ = evaluate(gate, lambda q, s, u: [{"value": 0, "n": 0}])
+        self.assertEqual(result["result"], "thin")
+
+    def test_raw_source_without_limit_max_fails_at_config_load(self):
+        gate = {"name": "p", "role": "extra", "rule": "max_count", "threshold": 1, "account": "main",
+                "source": {"kind": "raw", "query": RAW.replace(" LIMIT MAX", ""), "value_field": "duration"}}
+        nr = fakes.FakeNr(lambda q, s, u: [])
+        code, _ = self.run_main(config(gates=[self.two_gates()["gates"][0], gate]), nr)
+        self.assertEqual(code, 64)
+        self.assertEqual(nr.calls, [])
 
     def test_main_clean_and_never_calls_ldcli(self):
         nr = fakes.FakeNr(lambda q, s, u: [{"value": 1, "n": 10}])

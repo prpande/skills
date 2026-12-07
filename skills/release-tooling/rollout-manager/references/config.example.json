@@ -48,7 +48,7 @@
       "account": "main",
       "source": {
         "kind": "facet",
-        "query": "SELECT count(*) AS value FROM Transaction WHERE appName = 'orders-api' AND newPath IS TRUE AND httpResponseCode = '500' {exclusions} FACET siteId LIMIT MAX SINCE {since} UNTIL {until}"
+        "query": "SELECT count(*) AS value FROM Transaction WHERE appName = 'orders-api' AND newPath IS TRUE AND httpResponseCode IN ('401', '403', '404', '500') {exclusions} FACET siteId LIMIT MAX SINCE {since} UNTIL {until}"
       },
       "n_source": {
         "kind": "aggregate",
@@ -74,14 +74,14 @@
       "account": "main",
       "source": {
         "kind": "raw",
-        "query": "SELECT duration, siteId FROM Transaction WHERE appName = 'orders-api' AND newPath IS TRUE AND httpResponseCode != '499' SINCE {since} UNTIL {until} LIMIT MAX",
+        "query": "SELECT duration, siteId FROM Transaction WHERE appName = 'orders-api' AND newPath IS TRUE SINCE {since} UNTIL {until} LIMIT MAX",
         "value_field": "duration",
         "stat": "p95",
         "sites_field": "siteId"
       },
       "baseline": {
         "kind": "raw",
-        "query": "SELECT duration FROM Transaction WHERE appName = 'orders-api' AND siteId IN ({sites}) SINCE {since} UNTIL {until} LIMIT MAX",
+        "query": "SELECT duration FROM Transaction WHERE appName = 'orders-api' AND siteId IN ({sites}) AND newPath IS NOT TRUE SINCE {since} UNTIL {until} LIMIT MAX",
         "value_field": "duration",
         "stat": "p95",
         "offset_hours": 168

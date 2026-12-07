@@ -1,6 +1,9 @@
 # Reporting
 
-## Check report: `checks/<window-end ISO>.md`
+## Check report: `checks/<window-end epoch ms>.md`
+
+The name is the window end in epoch milliseconds, because ISO times contain
+colons, which Windows filenames refuse.
 
 The first line is exactly one of:
 - `clean`

@@ -71,10 +71,10 @@ class InitApproveCalibrateTests(Base):
         self.assertEqual(self.run_cmd("calibrate", "--quote", "ok", "--check-end", str(T + H))[0], 1)
         self.run_cmd("approve", "--quote", "go")
         self.run_cmd("record-check", "--start", str(T - H), "--end", str(T + H), "--verdict", "clean",
-                     "--report", "checks/a.md")
+                     "--report", "checks/a.md", now=T + H)
         self.assertEqual(self.run_cmd("calibrate", "--quote", "ok", "--check-end", str(T + H))[0], 1)
         self.run_cmd("record-check", "--start", str(T + H), "--end", str(T + 2 * H), "--verdict", "clean",
-                     "--report", "checks/b.md")
+                     "--report", "checks/b.md", now=T + 2 * H)
         config = rm_common.read_json(self.folder / "config.json")
         config["gates"] = [{"name": "tuned"}]
         rm_common.write_json_atomic(self.folder / "config.json", config)
@@ -94,36 +94,84 @@ class WindowTests(Base):
         self.put_state(steps=[{"from": None, "to": pct, "version": 5, "at": flip, "how": "go", "quote": "q"}],
                        last_end=last_end)
 
+    def windows(self, now):
+        return self.run_cmd("windows", "--now", str(now), now=now)
+
     def test_windows_split_and_catch_up(self):
         self.at_step(10, T - DAY, last_end=T)
-        _, out = self.run_cmd("windows", "--now", str(T + 5 * H))
+        _, out = self.windows(T + 5 * H)
         self.assertEqual(out["due"], [[T, T + 2 * H, 10], [T + 2 * H, T + 4 * H, 10]])
-        _, out = self.run_cmd("windows", "--now", str(T + 4 * H))
+        _, out = self.windows(T + 4 * H + rollout_state.SETTLE_MS)
         self.assertEqual(len(out["due"]), 2)
         for start, end, _ in out["due"]:
             self.run_cmd("record-check", "--start", str(start), "--end", str(end), "--verdict", "clean",
-                         "--report", "r.md")
-        _, out = self.run_cmd("windows", "--now", str(T + 5 * H))
+                         "--report", "r.md", now=T + 5 * H)
+        _, out = self.windows(T + 5 * H)
         self.assertEqual(out["due"], [])
 
     def test_windows_start_from_flip_when_never_checked(self):
         self.at_step(1, T)
-        _, out = self.run_cmd("windows", "--now", str(T + 2 * H + 1))
+        _, out = self.windows(T + 2 * H + rollout_state.SETTLE_MS)
         self.assertEqual(out["due"], [[T, T + H, 1], [T + H, T + 2 * H, 1]])
+
+    def test_window_waits_for_settle_margin(self):
+        self.at_step(10, T - DAY, last_end=T)
+        _, out = self.windows(T + 2 * H + rollout_state.SETTLE_MS - 1)
+        self.assertEqual(out["due"], [])
+        _, out = self.windows(T + 2 * H + rollout_state.SETTLE_MS)
+        self.assertEqual(out["due"], [[T, T + 2 * H, 10]])
+
+    def test_next_step_window_skips_to_next_allowed_day_in_local_cron_fields(self):
+        config = rm_common.read_json(self.folder / "config.json")
+        zone = rollout_state.dt.timezone(rollout_state.dt.timedelta(hours=5, minutes=30))
+        nxt = rollout_state.next_step_window(config, T, tz=zone)
+        self.assertEqual(nxt, {"start": T + 3 * DAY - 4 * H, "cron": "30 9 18 1 *"})
+
+    def test_next_step_window_is_strictly_after_now(self):
+        config = rm_common.read_json(self.folder / "config.json")
+        monday_window = T + 3 * DAY - 4 * H
+        nxt = rollout_state.next_step_window(config, monday_window, tz=rollout_state.dt.timezone.utc)
+        self.assertEqual(nxt["start"], monday_window + DAY)
+
+    def test_windows_prints_next_step_window(self):
+        self.at_step(10, T - DAY, last_end=T)
+        _, out = self.windows(T)
+        self.assertEqual(out["next_step_window"]["start"], T + 3 * DAY - 4 * H)
+        self.assertEqual(len(out["next_step_window"]["cron"].split()), 5)
+
+    def test_windows_refuses_now_ahead_of_clock(self):
+        self.at_step(10, T - DAY, last_end=T)
+        before = self.state()
+        code, _ = self.run_cmd("windows", "--now", str(T * 1000), now=T)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.state(), before)
+
+    def test_baseline_reach_counts_toward_retention(self):
+        config = rm_common.read_json(self.folder / "config.json")
+        config["gates"] = [{"name": "g", "rule": "max_ratio_vs_baseline",
+                            "baseline": {"offset_hours": 168, "query": "q"}}]
+        rm_common.write_json_atomic(self.folder / "config.json", config)
+        self.at_step(10, T - 20 * DAY, last_end=T - 2 * DAY)
+        _, out = self.windows(T)
+        self.assertTrue(out["due"])
+        self.assertTrue(all(start >= T - DAY for start, *_ in out["due"]))
+        uncovered = self.state()["uncovered"]
+        self.assertEqual(uncovered[0]["start"], T - 2 * DAY)
+        self.assertEqual(uncovered[0]["why"], "past retention")
 
     def test_window_closes_at_flip_and_names_its_step(self):
         flip = T + 90 * 60_000
         self.put_state(steps=[{"from": None, "to": 1, "version": 5, "at": T - DAY, "how": "go", "quote": "q"},
                               {"from": 1, "to": 10, "version": 6, "at": flip, "how": "go", "quote": "q"}],
                        last_end=T)
-        _, out = self.run_cmd("windows", "--now", str(T + 6 * H))
+        _, out = self.windows(T + 6 * H)
         self.assertEqual(out["due"], [[T, T + H, 1], [T + H, flip, 1],
                                       [flip, flip + 2 * H, 10], [flip + 2 * H, flip + 4 * H, 10]])
 
     def test_windows_past_retention_recorded_uncovered(self):
         self.at_step(50, T - 20 * DAY, last_end=T - 9 * DAY)
         now = T
-        _, out = self.run_cmd("windows", "--now", str(now))
+        _, out = self.windows(now)
         retention_start = now - 8 * DAY
         self.assertTrue(out["due"])
         self.assertTrue(all(start >= retention_start for start, *_ in out["due"]))
@@ -135,9 +183,10 @@ class WindowTests(Base):
 
     def test_gaps_reports_unchecked_interval(self):
         self.at_step(10, T)
-        self.run_cmd("record-check", "--start", str(T), "--end", str(T + 2 * H), "--verdict", "clean", "--report", "a")
+        self.run_cmd("record-check", "--start", str(T), "--end", str(T + 2 * H), "--verdict", "clean", "--report", "a",
+                     now=T + 6 * H)
         self.run_cmd("record-check", "--start", str(T + 4 * H), "--end", str(T + 6 * H), "--verdict", "clean",
-                     "--report", "b")
+                     "--report", "b", now=T + 6 * H)
         self.assertEqual(rollout_state.gaps(self.state(), T, T + 6 * H), [[T + 2 * H, T + 4 * H]])
         self.assertEqual(rollout_state.gaps(self.state(), T, T + 2 * H), [])
 
@@ -149,22 +198,34 @@ class RecordCheckTests(Base):
 
     def test_record_check_rules(self):
         args = ["--start", str(T), "--end", str(T + H), "--report", "r.md"]
-        self.assertEqual(self.run_cmd("record-check", *args, "--verdict", "trip", "--session-verdict", "clean")[0], 1)
+        now = T + H
+        self.assertEqual(self.run_cmd("record-check", *args, "--verdict", "trip", "--session-verdict", "clean",
+                                      now=now)[0], 1)
         self.assertEqual(self.run_cmd("record-check", *args, "--verdict", "thin", "--session-verdict", "clean",
-                                      "--reason", "looks fine")[0], 1)
-        self.assertEqual(self.run_cmd("record-check", *args, "--verdict", "trip")[0], 0)
+                                      "--reason", "looks fine", now=now)[0], 1)
+        self.assertEqual(self.run_cmd("record-check", *args, "--verdict", "trip", now=now)[0], 0)
         trips = rollout_state.open_trips(self.state())
         self.assertEqual(len(trips), 1)
         self.assertEqual(trips[0]["kind"], "trip")
-        self.assertEqual(trips[0]["opened_at"], T)
+        self.assertEqual(trips[0]["opened_at"], now)
         self.run_cmd("record-check", "--start", str(T - 5 * H), "--end", str(T - 4 * H), "--verdict", "clean",
-                     "--report", "old.md")
+                     "--report", "old.md", now=now)
         self.assertEqual(self.state()["last_end"], T + H)
+
+    def test_record_refuses_inverted_or_future_span(self):
+        before = self.state()
+        for start, end in ((T + H, T), (T, T), (T, T + H + 1), (T, T * 1000)):
+            check = self.run_cmd("record-check", "--start", str(start), "--end", str(end), "--verdict", "clean",
+                                 "--report", "r.md", now=T + H)
+            uncovered = self.run_cmd("record-uncovered", "--start", str(start), "--end", str(end),
+                                     "--why", "gap", now=T + H)
+            self.assertEqual((check[0], uncovered[0]), (1, 1))
+        self.assertEqual(self.state(), before)
 
     def test_session_downgrade_recorded_with_reason(self):
         code, _ = self.run_cmd("record-check", "--start", str(T), "--end", str(T + H), "--report", "r.md",
                                "--verdict", "trip", "--session-verdict", "clean",
-                               "--reason", "500s from excluded downstream outage")
+                               "--reason", "500s from excluded downstream outage", now=T + H)
         self.assertEqual(code, 0)
         check = self.state()["checks"][0]
         self.assertEqual(check["session_verdict"], "clean")
@@ -181,7 +242,8 @@ class RecordCheckTests(Base):
         self.assertEqual(self.run_cmd("resolve-trip", "--id", "nope", "--resolution", "x")[0], 1)
 
     def test_record_uncovered_advances_last_end(self):
-        self.run_cmd("record-uncovered", "--start", str(T), "--end", str(T + H), "--why", "newrelic unavailable")
+        self.run_cmd("record-uncovered", "--start", str(T), "--end", str(T + H), "--why", "newrelic unavailable",
+                     now=T + H)
         state = self.state()
         self.assertEqual(state["uncovered"], [{"start": T, "end": T + H, "why": "newrelic unavailable"}])
         self.assertEqual(state["last_end"], T + H)
@@ -277,9 +339,35 @@ class FinishAndAtomicTests(Base):
         self.assertEqual(sorted(p.name for p in self.folder.iterdir()),
                          ["config.json", "plan.md", "state.json"])
 
-    def test_registry_dir_default(self):
-        self.assertEqual(rollout_state.registry_dir({}),
-                         pathlib.Path.home() / ".claude" / "rollout-manager")
+    def test_registry_dir_env_override_wins_and_fallback_is_under_claude(self):
+        self.assertEqual(rollout_state.registry_dir({"ROLLOUT_MANAGER_HOME": str(self.home)}), self.home)
+        self.assertEqual(rollout_state.registry_dir({}).parts[-2:], (".claude", "rollout-manager"))
+
+    def test_registry_written_after_state_save_and_under_lock(self):
+        self.run_cmd("init")
+        real = rm_common.write_json_atomic
+        seen = {}
+
+        def spy(path, obj, **kwargs):
+            if pathlib.Path(path).name == "active.json":
+                seen["plan"] = self.state()["plan"]
+                seen["locked"] = (self.home / "active.json.lock").exists()
+            return real(path, obj, **kwargs)
+
+        with mock.patch.object(rm_common, "write_json_atomic", side_effect=spy):
+            self.assertEqual(self.run_cmd("approve", "--quote", "go")[0], 0)
+        self.assertIsNotNone(seen["plan"])
+        self.assertTrue(seen["locked"])
+        self.assertFalse((self.home / "active.json.lock").exists())
+
+    def test_held_registry_lock_refuses_registration(self):
+        self.run_cmd("init")
+        self.home.mkdir(parents=True)
+        (self.home / "active.json.lock").write_text("other", encoding="utf-8")
+        with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0.05):
+            code, _ = self.run_cmd("approve", "--quote", "go")
+        self.assertEqual(code, 1)
+        self.assertFalse((self.home / "active.json").exists())
 
 
 if __name__ == "__main__":

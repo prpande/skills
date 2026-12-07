@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import pathlib
+import subprocess
 import tempfile
 import unittest
 
@@ -20,9 +21,11 @@ class CheckTests(unittest.TestCase):
         self.root = pathlib.Path(self.tmp.name)
         self.registry = self.root / "home"
         self.sent = []
+        self.delivers = True
 
     def notify(self, title, body):
         self.sent.append((title, body))
+        return self.delivers
 
     def rollout(self, name="r", pct=10, heartbeat=T, verdict="clean"):
         state = fakes.empty_state()
@@ -103,6 +106,47 @@ class CheckTests(unittest.TestCase):
     def test_empty_registry(self):
         self.assertEqual(self.check(T), [])
 
+    def test_failed_alert_is_retried_next_run(self):
+        self.rollout(heartbeat=T)
+        self.delivers = False
+        self.check(T + 5 * H)
+        self.assertEqual(len(self.sent), 1)
+        self.delivers = True
+        self.assertEqual(len(self.check(T + 5 * H + 60_000)), 1)
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.check(T + 6 * H), [])
+        self.assertEqual(len(self.sent), 2)
+
+    def test_failed_recovery_notice_is_retried(self):
+        folder = self.rollout(heartbeat=T)
+        self.check(T + 5 * H)
+        self.heartbeat(folder, T + 7 * H)
+        self.delivers = False
+        self.check(T + 7 * H + 60_000)
+        self.delivers = True
+        self.check(T + 7 * H + 120_000)
+        self.assertEqual(len(self.sent), 3)
+        self.assertIn("watched again", self.sent[2][0])
+
+    def test_unreadable_registry_alerts_once(self):
+        self.registry.mkdir()
+        for bad in ("{not json", "﻿{}"):
+            (self.registry / "active.json").write_text(bad, encoding="utf-8")
+            self.sent.clear()
+            (self.registry / "watchdog-state.json").unlink(missing_ok=True)
+            self.assertEqual(len(self.check(T)), 1)
+            self.assertIn("registry", self.sent[0][0])
+            self.assertEqual(self.check(T + H), [])
+            self.assertEqual(len(self.sent), 1)
+
+    def test_registry_entry_without_path_is_skipped(self):
+        self.rollout(heartbeat=T)
+        path = self.registry / "active.json"
+        registry = rm_common.read_json(path)
+        registry["rollouts"].insert(0, {"flag": "enable-y"})
+        rm_common.write_json_atomic(path, registry)
+        self.assertEqual(len(self.check(T + 5 * H)), 1)
+
 
 class NotifyAndInstallTests(unittest.TestCase):
     def test_notify_windows_passes_text_through_env(self):
@@ -125,6 +169,35 @@ class NotifyAndInstallTests(unittest.TestCase):
         with contextlib.redirect_stderr(err):
             watchdog.notify_os("t", "b", platform="linux", run=run)
         self.assertIn("notification failed", err.getvalue())
+
+    def test_notify_reports_delivery(self):
+        self.assertTrue(watchdog.notify_os("t", "b", platform="linux", run=lambda a, **k: fakes.done()))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(watchdog.notify_os("t", "b", platform="linux", run=lambda a, **k: fakes.done(code=1)))
+
+    def test_install_failure_prints_reason_and_never_reads_stdin(self):
+        seen = {}
+
+        def run(argv, **kwargs):
+            seen.update(kwargs)
+            return fakes.done(code=1, stderr="ERROR: Access is denied.\r\n")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = watchdog.install(platform="win32", run=run, python_exe=r"C:\Py\python.exe",
+                                    script_path=r"C:\s\watchdog.py", task_name="rm")
+        self.assertEqual(code, 1)
+        self.assertIn("Access is denied", err.getvalue())
+        self.assertIs(seen["stdin"], subprocess.DEVNULL)
+        self.assertEqual(seen["errors"], "replace")
+
+    def test_uninstall_failure_prints_reason(self):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = watchdog.uninstall(platform="win32", run=lambda a, **k: fakes.done(code=1, stderr="no such task"),
+                                      task_name="rm")
+        self.assertEqual(code, 1)
+        self.assertIn("no such task", err.getvalue())
 
     def test_install_windows_command(self):
         calls = []
@@ -167,10 +240,10 @@ class NotifyAndInstallTests(unittest.TestCase):
             sent = []
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 code = watchdog.main(["check", "--registry", str(registry), "--now", str(T)],
-                                     notify=lambda t, b: sent.append(t))
+                                     notify=lambda t, b: sent.append(t) or True)
                 self.assertEqual(code, 1)
                 code = watchdog.main(["check", "--registry", str(registry), "--now", str(T)],
-                                     notify=lambda t, b: sent.append(t))
+                                     notify=lambda t, b: sent.append(t) or True)
                 self.assertEqual(code, 0)
             self.assertEqual(len(sent), 1)
             self.assertEqual(json.loads((registry / "watchdog-state.json").read_text(encoding="utf-8")),

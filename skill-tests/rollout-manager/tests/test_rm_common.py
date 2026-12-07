@@ -111,6 +111,52 @@ class RmCommonTests(unittest.TestCase):
         with self.assertRaises(rm_common.Unavailable):
             rm_common.find_cli("ldcli", which=lambda n: None)
 
+    def test_find_cli_refuses_cmd_and_bat_shims(self):
+        for shim in ("C:/npm/ldcli.cmd", "C:/npm/ldcli.BAT"):
+            with self.assertRaises(rm_common.Unavailable):
+                rm_common.find_cli("ldcli", which=lambda n, shim=shim: shim)
+        self.assertEqual(rm_common.find_cli("ldcli", which=lambda n: "C:/bin/ldcli.EXE"), "C:/bin/ldcli.EXE")
+
+    def test_cadence_hours_refuses_non_positive_hours(self):
+        for bad in (0, -1, None, "2", True):
+            config = fakes.example_config()
+            config["cadence"][0]["hours"] = bad
+            with self.assertRaises(rm_common.UsageError):
+                rm_common.cadence_hours(config, 0)
+            with self.assertRaises(rm_common.UsageError):
+                rm_common.cadence_ms(config, 0)
+
+    def test_state_lock_treats_permission_error_on_create_as_held(self):
+        state = self.dir / "state.json"
+        real_open = os.open
+        failures = [PermissionError("delete pending")]
+
+        def flaky(path, flags, *args):
+            if failures:
+                raise failures.pop(0)
+            return real_open(path, flags, *args)
+
+        with mock.patch.object(rm_common.os, "open", side_effect=flaky):
+            with rm_common.state_lock(state):
+                self.assertTrue((self.dir / "state.json.lock").exists())
+        self.assertEqual(failures, [])
+
+    def test_state_lock_ignores_unlink_failure_after_body(self):
+        state = self.dir / "state.json"
+        with mock.patch.object(pathlib.Path, "unlink", side_effect=PermissionError("scanner")):
+            with rm_common.state_lock(state):
+                pass
+
+    def test_state_lock_waits_when_stale_check_is_denied(self):
+        state = self.dir / "state.json"
+        lock = self.dir / "state.json.lock"
+        lock.write_text("1", encoding="utf-8")
+        with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0):
+            with mock.patch.object(pathlib.Path, "stat", side_effect=PermissionError("denied")):
+                with self.assertRaises(rm_common.Locked):
+                    with rm_common.state_lock(state):
+                        pass
+
     def test_exit_for(self):
         self.assertEqual(rm_common.exit_for(rm_common.UsageError("x")), 64)
         self.assertEqual(rm_common.exit_for(rm_common.Unavailable("x")), 66)

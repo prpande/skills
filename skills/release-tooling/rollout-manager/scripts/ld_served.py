@@ -14,6 +14,7 @@ import nr_gate
 import rm_common
 
 SKIPPED_ATTRIBUTES = {"key", "kind"}
+ZERO_HIT_ODDS = 0.01
 
 
 def clause_attributes(norm):
@@ -21,12 +22,32 @@ def clause_attributes(norm):
             if c.get("op") != "segmentMatch" and c.get("attribute") not in SKIPPED_ATTRIBUTES}
 
 
+def uses_segments(norm):
+    return any(c.get("op") == "segmentMatch" for r in norm["rules"] for c in r["clauses"])
+
+
+def segment_attributes(norm, config):
+    if not uses_segments(norm):
+        return set()
+    listed = config["contexts"].get("segment_attributes")
+    if listed is None:
+        raise rm_common.UsageError("a rule matches a segment, so contexts.segment_attributes must list the "
+                                   "attributes the segments test (an empty list if they test none)")
+    return set(listed) - SKIPPED_ATTRIBUTES
+
+
+def required_attributes(config, needed):
+    required = set(needed)
+    bucket_by = config["flag"].get("bucket_by")
+    if bucket_by and bucket_by != "key":
+        required.add(bucket_by)
+    return required
+
+
 def build_context(entry, config, needed):
     flag = config["flag"]
     context = {"kind": flag["context_kind"], "key": entry["key"], **entry.get("attributes", {})}
-    required = set(needed)
-    if flag.get("bucket_by") and flag["bucket_by"] != "key":
-        required.add(flag["bucket_by"])
+    required = required_attributes(config, needed)
     missing = sorted(a for a in required if a not in context)
     if missing:
         raise rm_common.UsageError(f"context {entry['key']!r} lacks attributes {missing}; "
@@ -46,6 +67,11 @@ def evaluate(config, context, *, run=subprocess.run, ldcli="ldcli"):
     return {"value": item.get("_value"), "reason_kind": reason.get("kind"), "rule_id": reason.get("ruleID") or ""}
 
 
+def sees_zero_hits(n, pct):
+    """True when a correct step would show no hits in n contexts less than 1% of the time."""
+    return n > 0 and (1 - pct / 100) ** n <= ZERO_HIT_ODDS
+
+
 def share_ok(hits, n, pct, z=3.0):
     if n <= 0:
         return False
@@ -54,10 +80,12 @@ def share_ok(hits, n, pct, z=3.0):
         return hits == 0
     if p >= 1:
         return hits == n
+    if hits == 0 and sees_zero_hits(n, pct):
+        return False
     return abs(hits / n - p) <= z * math.sqrt(p * (1 - p) / n)
 
 
-def sample_entries(config, *, run=subprocess.run, which=None, now_ms=None, size=None):
+def sample_entries(config, *, run=subprocess.run, which=None, now_ms=None, size=None, required=()):
     contexts = config["contexts"]
     size = size or contexts.get("sample_size", 200)
     src = contexts["sample"]
@@ -66,21 +94,25 @@ def sample_entries(config, *, run=subprocess.run, which=None, now_ms=None, size=
     now_ms = now_ms if now_ms is not None else rm_common.now_ms()
     cli = rm_common.find_cli("newrelic", **({"which": which} if which else {}))
     account = config["newrelic"]["accounts"][src["account"]]
-    rows, _ = nr_gate.pull_raw(lambda q: nr_gate.nrql(account, q, run=run, cli=cli), src["nrql"],
-                               now_ms - rm_common.DAY, now_ms)
+    query = nr_gate.render(src["nrql"], now_ms - rm_common.DAY, now_ms)
+    rows = nr_gate.nrql(account, query, run=run, cli=cli)
+    attribute_fields = src.get("attribute_fields", {})
+    needed_fields = [attribute_fields[a] for a in required if a in attribute_fields]
     entries, seen = [], set()
     for row in rows:
-        if row.get(src["key_field"]) is None:
+        if row.get(src["key_field"]) is None or any(row.get(f) is None for f in needed_fields):
             continue
         key = str(row[src["key_field"]])
         if key in seen:
             continue
         seen.add(key)
-        entries.append({"key": key, "attributes": {attr: row[field] for attr, field
-                                                   in src.get("attribute_fields", {}).items()
+        entries.append({"key": key, "attributes": {attr: row[field] for attr, field in attribute_fields.items()
                                                    if row.get(field) is not None}})
         if len(entries) == size:
             break
+    if rows and not entries:
+        raise rm_common.UsageError("no sampled row carries every attribute the rules test; "
+                                   "check contexts.sample.attribute_fields")
     return entries
 
 
@@ -101,7 +133,7 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms):
         ldcli = rm_common.find_cli("ldcli", **({"which": which} if which else {}))
         norm = ld_state.normalise(ld_state.get_flag(config, run=run, ldcli=ldcli), flag_cfg["environment"])
         pct = ld_state.pct_of(ld_state.moving_weights(norm, flag_cfg["moving_part"], flag_cfg["new_path_variation"]))
-        needed = clause_attributes(norm)
+        needed = clause_attributes(norm) | segment_attributes(norm, config)
         new_value = flag_cfg["new_path_variation"]
 
         def check(entries, want_new):
@@ -114,7 +146,8 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms):
         internal = check(config["contexts"].get("internal", []), True)
         excluded = check(config["contexts"].get("excluded", []), False)
         sampled = []
-        for entry in sample_entries(config, run=run, which=which, now_ms=now(), size=args.sample):
+        for entry in sample_entries(config, run=run, which=which, now_ms=now(), size=args.sample,
+                                     required=required_attributes(config, needed)):
             served = evaluate(config, build_context(entry, config, needed), run=run, ldcli=ldcli)
             sampled.append({"key": entry["key"], **served})
     except rm_common.CliError as error:
@@ -129,10 +162,12 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms):
     ok = all(c["ok"] for c in internal + excluded) and sample_ok
     summary = {"pct": pct, "internal": internal, "excluded": excluded,
                "sample": {"n": len(sampled), "considered": len(considered), "hits": hits,
-                          "share": hits / len(considered) if considered else None, "ok": sample_ok},
+                          "share": hits / len(considered) if considered else None, "ok": sample_ok,
+                          "detects_zero": sees_zero_hits(len(considered), pct)},
                "ok": ok}
+    note = "" if pct <= 0 or sees_zero_hits(len(considered), pct) else "; too few contexts to tell zero hits from a correct step"
     rm_common.emit(summary, f"{'as expected' if ok else 'NOT as expected'}: {hits}/{len(considered)} "
-                            f"sampled contexts on the new path at {pct:g}%")
+                            f"sampled contexts on the new path at {pct:g}%{note}")
     return 0 if ok else 1
 
 

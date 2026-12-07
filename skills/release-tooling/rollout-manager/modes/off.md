@@ -23,9 +23,14 @@ report-only. Those never trigger `off` without the user's words.
      --comment "flag-off: <hard verdict at <window end Z> | go: \"<quote>\">" --how off [--quote "<quote>"]
    ```
 3. Act on the exit code the same way as `modes/step.md`.
-4. Run `ld_served.py`. Ordinary contexts must now get the old path.
-5. Run `rollout_state.py open-trip --kind flag-off --summary "<reason>"`.
-   Push a notification, and report in one line with the evidence.
+4. Once the write is verified, run
+   `rollout_state.py open-trip --kind flag-off --summary "<reason>"` and push
+   a notification, before any further check.
+5. Run `ld_served.py`. Ordinary contexts must now get the old path. Exit 1,
+   64 or 66 is not a reason to skip step 4: report the contexts that got the
+   new path or that the served values are unchecked, open a trip with
+   `--kind served-mismatch` and push a notification. Then report in one
+   line with the evidence.
 6. **App flags:** say that devices pick up the change on their next flag
    update or restart. When the rollback lag has been measured, give it.
 

@@ -51,6 +51,24 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(ld_served.clause_attributes(ld_state.normalise(flag, "production")), {"platform"})
 
 
+class SegmentTests(unittest.TestCase):
+    def norm(self):
+        return ld_state.normalise(fakes.flag_json(rules=[
+            fakes.rule("r2", variation=0, clauses=[{"attribute": "segmentMatch", "op": "segmentMatch",
+                                                    "values": ["seg"]}])]), "production")
+
+    def test_segment_rule_requires_listed_segment_attributes(self):
+        cfg = fakes.example_config()
+        with self.assertRaises(rm_common.UsageError):
+            ld_served.segment_attributes(self.norm(), cfg)
+        cfg["contexts"]["segment_attributes"] = ["plan", "key"]
+        self.assertEqual(ld_served.segment_attributes(self.norm(), cfg), {"plan"})
+
+    def test_no_segment_rule_needs_no_listing(self):
+        norm = ld_state.normalise(fakes.flag_json(), "production")
+        self.assertEqual(ld_served.segment_attributes(norm, fakes.example_config()), set())
+
+
 class ShareTests(unittest.TestCase):
     def test_share_ok_edges(self):
         self.assertTrue(ld_served.share_ok(0, 200, 0))
@@ -60,6 +78,13 @@ class ShareTests(unittest.TestCase):
         self.assertTrue(ld_served.share_ok(20, 200, 10))
         self.assertFalse(ld_served.share_ok(45, 200, 10))
         self.assertFalse(ld_served.share_ok(0, 0, 10))
+
+    def test_zero_hits_fail_when_a_correct_step_would_show_some(self):
+        self.assertFalse(ld_served.share_ok(0, 500, 1))
+        self.assertFalse(ld_served.share_ok(0, 200, 5))
+        self.assertTrue(ld_served.share_ok(0, 200, 1))
+        self.assertTrue(ld_served.sees_zero_hits(500, 1))
+        self.assertFalse(ld_served.sees_zero_hits(200, 1))
 
 
 class EvaluateTests(unittest.TestCase):
@@ -148,6 +173,44 @@ class MainTests(unittest.TestCase):
                                    {"key": "2", "attributes": {"platform": "iOS"}},
                                    {"key": "3", "attributes": {}}])
         self.assertIn(f"SINCE {T - 24 * 3_600_000} UNTIL {T}", nr.queries[0])
+
+    def nrql_config(self):
+        cfg = fakes.example_config()
+        cfg["contexts"]["sample"] = {"nrql": "SELECT site, plat FROM T SINCE {since} UNTIL {until} LIMIT MAX",
+                                     "account": "main", "key_field": "site",
+                                     "attribute_fields": {"platform": "plat"}}
+        return cfg
+
+    def test_sample_issues_one_query_even_when_the_row_cap_is_hit(self):
+        nr = fakes.FakeNr(lambda q, s, u: [{"site": i, "plat": "iOS"} for i in range(5000)])
+        entries = ld_served.sample_entries(self.nrql_config(), run=fakes.routed(nr=nr), which=lambda n: n,
+                                           now_ms=T, size=50)
+        self.assertEqual(len(entries), 50)
+        self.assertEqual(len(nr.queries), 1)
+
+    def test_sample_skips_rows_missing_a_required_attribute(self):
+        nr = fakes.FakeNr(lambda q, s, u: [{"site": 1}, {"site": 1, "plat": "iOS"}, {"site": 2, "plat": "iOS"}])
+        entries = ld_served.sample_entries(self.nrql_config(), run=fakes.routed(nr=nr), which=lambda n: n,
+                                           now_ms=T, required={"platform"})
+        self.assertEqual([e["key"] for e in entries], ["1", "2"])
+
+    def test_sample_with_no_complete_row_is_usage_error(self):
+        nr = fakes.FakeNr(lambda q, s, u: [{"site": 1}, {"site": 2}])
+        with self.assertRaises(rm_common.UsageError):
+            ld_served.sample_entries(self.nrql_config(), run=fakes.routed(nr=nr), which=lambda n: n,
+                                     now_ms=T, required={"platform"})
+
+    def test_main_ignores_a_sampled_row_without_the_rule_attribute(self):
+        cfg = self.config()
+        cfg["contexts"]["sample"] = self.nrql_config()["contexts"]["sample"]
+        cfg["contexts"]["sample_size"] = 5
+        flag = fakes.flag_json(fallthrough_pct=100, rules=[fakes.rule(
+            "r-ios", variation=1, clauses=[{"attribute": "platform", "op": "in", "values": ["iOS"]}])])
+        nr = fakes.FakeNr(lambda q, s, u: [{"site": 0}] + [{"site": i, "plat": "iOS"} for i in range(1, 6)])
+        code, out = self.run_main(cfg, fakes.FakeLd(flag, evaluator=lambda c: (c["key"] != "x-1", "FALLTHROUGH", "")),
+                                  nr=nr)
+        self.assertNotEqual(code, 64)
+        self.assertEqual(out["sample"]["n"], 5)
 
 
 if __name__ == "__main__":

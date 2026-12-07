@@ -5,7 +5,7 @@ description: >
   staged percentage rollout (internal, 1%, 10% ... 100%) with New Relic health checks
   between steps; when taking over a flag rollout someone has been stepping by hand;
   when checking on, pausing, or turning off a rollout in progress; or when a rollout
-  has reached 100% and the flag needs removing. Triggers: "/rollout-manager", "roll out
+  is at 100% and the flag needs removing. Triggers: "/rollout-manager", "roll out
   this flag", "ramp the flag", "pick up this rollout", "rollout status", "flag-off".
 argument-hint: "plan <flag> [change] [duration] [impact] | adopt <flag> | tick | step <flag> <pct> | off <flag> | status [flag] | cleanup <flag>"
 ---

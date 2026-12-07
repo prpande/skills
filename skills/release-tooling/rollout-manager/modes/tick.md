@@ -9,6 +9,9 @@ A run by hand without `--owner`:
 
 Take one rollout at a time, in this order:
 
+Every `--now <ms>` below is the current epoch in milliseconds. Get it with
+`python -c "import time; print(int(time.time() * 1000))"`.
+
 ## 1. Heartbeat
 
 `rollout_state.py lease refresh --folder <f> --owner-name <name> --owner-id <id> --now <ms>`.
@@ -32,8 +35,11 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
    1. Each window is `[start, end, step]`. Run
       `nr_gate.py --config <f>/config.json --since <start> --until <end> --step <step>`.
    2. Exit 64: stop this rollout and report the config error.
-   3. Exit 66: the window stays due. Report it and try again next tick.
-      After two failed ticks, run `record-uncovered --why "newrelic unavailable"`.
+   3. Exit 66: stop checking this rollout for this tick, and record no later
+      window. The window stays the earliest due one and is tried again next
+      tick. `windows` writes it off once it is past New Relic retention. To
+      write it off sooner, only on the user's say-so, run
+      `rollout_state.py record-uncovered --folder <f> --start <s> --end <e> --why "newrelic unavailable"`.
    4. Judge what the script cannot:
       - Is a 500 from a downstream failure? Prove it on routes that never
         read the flag before treating it as excluded, and treat it so only
@@ -41,7 +47,7 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
       - Is a latency trip driven by one or two sites? Compare each with its
         own four-week history.
       - If your verdict differs from the script's, it needs a written reason.
-   5. Write `checks/<window-end ISO>.md` per `references/reporting.md`.
+   5. Write `checks/<window-end epoch ms>.md` per `references/reporting.md`.
    6. Run `rollout_state.py record-check --start <s> --end <e> --verdict <script verdict> --report <path>`.
       Add `--session-verdict <v> --reason "<why>"` only when your verdict
       differs. A script `trip` or `hard` opens a trip either way, so the
@@ -62,10 +68,13 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
 2. **Exit 0:** run `modes/step.md` with `how auto` and `--to` the policy's
    `next`. `ld_step.py` re-runs the policy and refuses any other target.
 3. **Exit 1:**
-   - **Only `within_auto_ceiling` fails** (or it fails together with
-     `not_after_trip` for a resolved trip): ask the user for the go, once,
-     with the evidence and the case against. Check `decisions.md` for an
-     open question on this step first; don't ask twice.
+   - **Only `within_auto_ceiling`, `not_after_trip` or `no_open_trip` fail:**
+     ask the user for the go, once, with the evidence and the case against.
+     Check `decisions.md` for an open question on this step first; don't ask
+     twice. For an open trip, ask whether it is closed as well. If the user
+     says it is, run
+     `rollout_state.py resolve-trip --folder <f> --id <trip id> --resolution "<the user's words>"`
+     before the step, which then runs with `how go`.
    - **Calibration is the gap:** if `calibrated` fails and a full check
      after approval exists, ask the user to accept calibration once. Show
      the numbers, and any threshold you propose to change. Changes go into
@@ -74,8 +83,9 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
    - **Otherwise** print the failing conditions in the tick line and wait.
 4. **Step window.** If a step will be due but the next cron fire lands
    outside `step_window_utc`, create a one-off `CronCreate` job
-   (`recurring: false`) at the window's start, converted to local time, with
-   the same tick prompt.
+   (`recurring: false`) with the same tick prompt. Take its schedule from
+   `next_step_window.cron` in the `windows` output, which is the next window
+   start in local cron fields.
 
 ## 5. At 100%
 

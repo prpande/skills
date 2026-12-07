@@ -184,8 +184,8 @@ The skill's `references/rollout-folder.md` holds the exact keys.
 
 - `plan`: `approved_at`, `quote` (the user's words), `plan_sha`
   and `config_sha` at approval.
-- `calibrated`: `false` until the user accepts a check whose window
-  starts after approval; then the time and the quote. Accepting
+- `calibrated`: `null` until the user accepts a check whose window
+  starts after approval; then `at`, `quote` and `check_end`. Accepting
   calibration re-binds `plan_sha` and `config_sha` in the same write,
   since calibration usually adjusts thresholds.
 - `flag_version`: the last version the skill wrote or verified.

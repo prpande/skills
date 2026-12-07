@@ -15,7 +15,7 @@ User-level Claude Code skills maintained by @prpande.
 | [`squad-learnings`](./skills/team-tooling/squad-learnings/SKILL.md) | Per-machine ledger of engineering learnings, captured as they happen; `install` wires proactive capture into the user's global CLAUDE.md, `review` compiles a quarter-half readout. Works on a bare Claude Code install. |
 | [`contribution-log`](./skills/career-tooling/contribution-log/SKILL.md) | Local-first record of what the user delivered, captured at milestone moments; window-based `review` (week/month/cycle/quarter/year) with opt-in GitHub/ADO/Notion/Slack enrichment, and a `promo` mode for annual-review and promotion packages. |
 | [`human-reply`](./skills/team-tooling/human-reply/SKILL.md) | Draft, rewrite, or audit a Slack, GitHub, or Notion message in the user's own voice. A guided setup measures the user's real messages per channel, filters out AI-drafted ones, and writes a voice profile to the home folder. Text only, never posts. |
-| [`rollout-manager`](./skills/release-tooling/rollout-manager/SKILL.md) | Run a LaunchDarkly percentage rollout of a backend change from a Claude session: plan the ladder from duration and impact, check New Relic gates every interval, step automatically up to an approved ceiling, turn the flag path off on a hard failure, and adopt rollouts someone was stepping by hand. |
+| [`rollout-manager`](./skills/release-tooling/rollout-manager/SKILL.md) | Run a LaunchDarkly percentage rollout of a backend or app change from a Claude session: plan the ladder from duration and impact, check New Relic gates every interval, step automatically up to an approved ceiling, turn the flag path off on a hard failure, and adopt rollouts someone was stepping by hand. |
 
 ## Supporting library
 

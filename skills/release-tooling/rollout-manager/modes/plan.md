@@ -96,6 +96,12 @@ If the user strikes the grant, set `"flag_off_grant": false` before running
 
 ## 7. Step 0 and 1%
 
+0. **Lease first:** `step.md` refreshes the lease and `ld_step.py` refuses
+   a session that does not hold it, so claim it now with a fresh random
+   `<owner-id>` (section 8 reuses it):
+   ```
+   rollout_state.py lease claim --folder <folder> --owner-name "<session name>" --owner-id <owner-id> --now <ms>
+   ```
 1. **Test environment first:**
    `ld_step.py init --folder <folder> --quote "<approval quote>" --environment test`.
    Exit 0 is required.
@@ -106,7 +112,7 @@ If the user strikes the grant, set `"flag_off_grant": false` before running
    contexts must get the new path.
 4. **The 1% step:** `modes/step.md`, with `how go` and the approval quote.
 
-## 8. Arm the schedule, the lease and the watchdog
+## 8. Arm the schedule and the watchdog
 
 **Schedule (`CronCreate`).**
 - If no `/rollout-manager tick` job exists in `CronList`, create one:
@@ -114,7 +120,7 @@ If the user strikes the grant, set `"flag_off_grant": false` before running
   - a cron at the shortest cadence among this session's active rollouts,
     on an off-minute;
   - prompt `/rollout-manager tick --owner <owner-id>`, where `<owner-id>`
-    is a fresh random id.
+    is the id used to claim the lease in section 7.
 - How the cron behaves:
   - Times are local, not UTC.
   - A job fires only while the session is idle, and may run up to half its
@@ -123,11 +129,6 @@ If the user strikes the grant, set `"flag_off_grant": false` before running
     saying so, and `tick` re-arms on that note.
 - If the harness has no cron tool, say so. The user runs
   `/rollout-manager tick` by hand.
-
-**Lease.**
-```
-rollout_state.py lease claim --folder <folder> --owner-name "<session name>" --owner-id <owner-id> --now <ms>
-```
 
 **Watchdog.**
 - Check whether it is installed: `schtasks /Query /TN rollout-manager-watchdog`

@@ -17,13 +17,28 @@ SITE_CHUNK = 250
 DEFAULT_FACET_LIMIT = 10
 EXIT = {"clean": 0, "trip": 1, "hard": 2, "thin": 3}
 RULES = ("max_count", "max_rate", "max_ratio_vs_baseline", "max_ratio_vs_control", "min_share", "max_share")
+SHARE_RULES = ("min_share", "max_share")
+SOURCE_KEYS = ("source", "baseline", "control", "n_source")
+QUERY_REJECTED = re.compile(r"syntax error|nrql[_ ]syntax|parse error|failed to parse|invalid nrql|"
+                            r"mismatched input|extraneous input|no viable alternative", re.I)
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"no verdict: {message}", file=sys.stderr)
+        sys.exit(64)
 
 
 def nrql(account_id, query, *, run=subprocess.run, cli="newrelic"):
     try:
         rows = rm_common.run_json([cli, "nrql", "query", "--accountId", str(account_id), "--query", query], run=run)
     except rm_common.CliError as error:
+        if QUERY_REJECTED.search(f"{error} {error.stdout} {error.stderr}"):
+            raise rm_common.UsageError(f"newrelic rejected the query: {error}: {query}") from None
         raise rm_common.Unavailable(f"newrelic query failed: {error}") from None
+    except OSError as error:
+        raise rm_common.Unavailable(f"newrelic could not run: {error}") from None
     if not isinstance(rows, list):
         raise rm_common.Unavailable(f"newrelic returned {type(rows).__name__}, not a list of rows")
     return rows
@@ -50,9 +65,26 @@ def render(template, since, until, *, sites=None, exclusions=""):
     return text
 
 
-def pull_raw(query_fn, template, since, until, *, cap=CAP, min_span_ms=60_000, sites=None):
-    if not re.search(r"\bLIMIT\s+MAX\b", template, re.I):
+def limit_token(template):
+    match = re.search(r"\bLIMIT\s+(\d+|MAX)\b", template, re.I)
+    return match.group(1).upper() if match else None
+
+
+def require_limit_max(template):
+    if limit_token(template) != "MAX":
         raise rm_common.UsageError(f"a raw query needs LIMIT MAX, or New Relic truncates it silently: {template}")
+
+
+def validate_config(config):
+    for gate in config["gates"]:
+        for key in SOURCE_KEYS:
+            src = gate.get(key)
+            if isinstance(src, dict) and src.get("kind") == "raw":
+                require_limit_max(src["query"])
+
+
+def pull_raw(query_fn, template, since, until, *, cap=CAP, min_span_ms=60_000, sites=None):
+    require_limit_max(template)
     rows = query_fn(render(template, since, until, sites=sites))
     if len(rows) < cap:
         return rows, False
@@ -65,8 +97,8 @@ def pull_raw(query_fn, template, since, until, *, cap=CAP, min_span_ms=60_000, s
 
 
 def facet_capped(rows, template):
-    match = re.search(r"\bLIMIT\s+(\d+|MAX)\b", template, re.I)
-    limit = DEFAULT_FACET_LIMIT if not match else CAP if match.group(1).upper() == "MAX" else int(match.group(1))
+    token = limit_token(template)
+    limit = DEFAULT_FACET_LIMIT if token is None else CAP if token == "MAX" else int(token)
     return len(rows) >= limit
 
 
@@ -142,6 +174,9 @@ def errors_check(gate, since, until, *, config, query_fn):
     exclusions = config.get("exclusions", [])
     clause = "".join(f" AND NOT ({e['where']})" for e in exclusions)
     src = gate["source"]
+    if exclusions and "{exclusions}" not in src["query"]:
+        raise rm_common.UsageError(f"gate {gate['name']}: exclusions are configured but the errors source query "
+                                   "has no {exclusions} placeholder")
     counted = run_source(src, since, until, query_fn=query_fn, exclusions=clause)
     total = run_source(gate["n_source"], since, until, query_fn=query_fn)["value"] or 0
     count = counted["value"] or 0
@@ -155,7 +190,7 @@ def errors_check(gate, since, until, *, config, query_fn):
     threshold = gate.get("threshold", 0)
     if hard:
         outcome = "fail"
-    elif counted["capped"] or _short(total, gate.get("min_n", 0)):
+    elif counted["capped"] or total == 0 or _short(total, gate.get("min_n", 0)):
         outcome = "thin"
     else:
         outcome = "fail" if count > threshold else "pass"
@@ -167,11 +202,16 @@ def errors_check(gate, since, until, *, config, query_fn):
 def wrong_host_check(gate, since, until, *, config, query_fn):
     share = config["hard"]["wrong_host_share"]
     min_n = gate.get("min_n", 0)
-    rows = run_source(gate["source"], since, until, query_fn=query_fn)["rows"]
-    over = [r for r in rows if r.get("n") and (r.get("value") or 0) / r["n"] > share]
+    source = run_source(gate["source"], since, until, query_fn=query_fn)
+    rows = source["rows"]
+    if any("n" not in r or "value" not in r for r in rows):
+        raise rm_common.UsageError(f"gate {gate['name']}: wrong_host source rows need value and n (AS value, AS n)")
+    over = [r for r in rows if r["n"] and (r["value"] or 0) / r["n"] > share]
     hard_hosts = [r.get("facet") for r in over if r["n"] >= min_n]
     if hard_hosts:
         return _result(gate, "fail", threshold=share, detail=f"hosts failing: {hard_hosts}", hard=True)
+    if source["capped"] or not rows:
+        return _result(gate, "thin", threshold=share, detail="host query empty or hit its facet limit", hard=False)
     if over:
         return _result(gate, "thin", threshold=share, detail="failing hosts below min_n", hard=False)
     return _result(gate, "pass", threshold=share, hard=False)
@@ -187,18 +227,21 @@ def evaluate(gate, since, until, *, step_pct, config, query_fn):
     if rule not in RULES:
         raise rm_common.UsageError(f"gate {gate.get('name')}: unknown rule {rule!r}")
     min_n = gate.get("min_n", 0)
+    threshold = gate.get("threshold")
+    if threshold is None and not (rule in SHARE_RULES and "threshold_factor" in gate):
+        raise rm_common.UsageError(f"gate {gate.get('name')}: rule {rule} needs a threshold")
     flag = run_source(gate["source"], since, until, query_fn=query_fn)
     if flag["capped"]:
         return _result(gate, "thin", n=flag["n"], detail="flag-path query hit its cap")
-    if _short(flag["n"], min_n) or flag["value"] is None:
+    needs_n = rule == "max_rate" or rule in SHARE_RULES
+    if _short(flag["n"], min_n) or flag["value"] is None or (needs_n and not flag["n"]):
         return _result(gate, "thin", n=flag["n"], detail=f"below min_n {min_n}")
-    threshold = gate.get("threshold")
     if rule == "max_count":
         value, ok = flag["value"], flag["value"] <= threshold
     elif rule == "max_rate":
         value = flag["value"] / flag["n"] * gate.get("per", 1000)
         ok = value <= threshold
-    elif rule in ("min_share", "max_share"):
+    elif rule in SHARE_RULES:
         value = flag["value"] / flag["n"]
         if threshold is None:
             expected = step_pct / 100 * config["flag"].get("version_ceiling", 1.0)
@@ -229,7 +272,7 @@ def verdict(results):
 
 
 def main(argv=None, *, run=subprocess.run, which=None):
-    parser = argparse.ArgumentParser(description="Run a rollout's New Relic gates over one window.")
+    parser = _Parser(description="Run a rollout's New Relic gates over one window.")
     parser.add_argument("--config", required=True)
     parser.add_argument("--since", type=int, required=True)
     parser.add_argument("--until", type=int, required=True)
@@ -252,11 +295,23 @@ def main(argv=None, *, run=subprocess.run, which=None):
                 return nrql(accounts[account], query, run=run, cli=cli)
             return query_fn
 
-        results = [evaluate(g, args.since, args.until, step_pct=args.step, config=config,
-                            query_fn=query_for(g.get("account", "main"))) for g in config["gates"]]
+        validate_config(config)
+        results, unavailable = [], []
+        for g in config["gates"]:
+            try:
+                results.append(evaluate(g, args.since, args.until, step_pct=args.step, config=config,
+                                        query_fn=query_for(g.get("account", "main"))))
+            except rm_common.Unavailable as error:
+                unavailable.append(error)
+                results.append(_result(g, "thin", detail=f"newrelic unavailable: {error}"))
+        if unavailable and len(unavailable) == len(results):
+            raise unavailable[0]
     except (rm_common.UsageError, rm_common.Unavailable) as error:
         print(f"no verdict: {error}", file=sys.stderr)
         return rm_common.exit_for(error)
+    except Exception as error:
+        print(f"no verdict: config or internal error: {type(error).__name__}: {error}", file=sys.stderr)
+        return 64
     outcome = verdict(results)
     excluded = [e for r in results for e in r.get("excluded", [])]
     rm_common.emit({"verdict": outcome, "since": args.since, "until": args.until, "results": results,
