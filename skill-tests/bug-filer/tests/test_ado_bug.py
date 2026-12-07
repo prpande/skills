@@ -210,6 +210,18 @@ class DraftTests(unittest.TestCase):
         self.assertEqual([op for op in ado_bug.build_update_patch(draft(), readback(draft()))
                           if op["path"] == "/relations/-"], [])
 
+    def test_update_patch_removes_a_different_existing_parent_first(self):
+        current = readback(draft(related=[], parent=77))
+        current["relations"].append({"rel": "System.LinkTypes.Related",
+                                     "url": "https://dev.azure.com/contoso/g/_apis/wit/workItems/5"})
+        ops = ado_bug.build_update_patch(draft(related=[], parent=88), current)
+        relation_ops = [op for op in ops if op["path"].startswith("/relations")]
+        self.assertEqual([(op["op"], op["path"]) for op in relation_ops],
+                         [("remove", "/relations/0"), ("add", "/relations/-")])
+        self.assertTrue(relation_ops[1]["value"]["url"].endswith("/88"))
+        same = ado_bug.build_update_patch(draft(related=[], parent=77), current)
+        self.assertEqual([op for op in same if op["path"].startswith("/relations")], [])
+
     def test_readback_equal_after_ado_rewrites(self):
         d = draft(repro_steps_html=GOOD + '<p><a href="https://x.example/a?b=1&amp;c=2">log</a></p>')
         stored = "<div>" + d["repro_steps_html"].replace("<p>", '<p style="margin:0">') + "</div>"
@@ -466,6 +478,66 @@ class ClientTests(AdoTestCase):
             self.client().request("GET", "wit/workitems/7", api_version="7.1")
         self.assertEqual(caught.exception.status, 0)
 
+    def test_every_request_suppresses_signin_redirect(self):
+        self.fake.on("GET", r"/wit/workitems/7\?", item(7))
+        self.client().request("GET", "wit/workitems/7", api_version="7.1")
+        headers = {k.lower(): v for k, v in self.fake.requests[0]["headers"].items()}
+        self.assertEqual(headers.get("x-tfs-fedauthredirect"), "Suppress")
+
+    def test_signin_redirect_is_auth_failure(self):
+        redirect = urllib.error.HTTPError("u", 302, "Found",
+                                          {"Location": "https://login.example.test/_signin?realm=x"}, io.BytesIO(b""))
+        self.fake.on("GET", r"/wit/workitems", redirect)
+        code, _, err = self.run_main("get", *ORG, "--id", "7")
+        self.assertEqual(code, 5)
+        self.assertIn("ADO auth failed", err)
+
+    def test_reset_while_reading_error_body_is_ado_error(self):
+        class Resetting:
+            def read(self, *args):
+                raise ConnectionResetError("reset")
+
+            def close(self):
+                pass
+
+        failure = urllib.error.HTTPError("u", 500, "err", {}, Resetting())
+        self.fake.on("GET", r"/wit/workitems", failure)
+        with self.assertRaises(ado_bug.AdoError) as caught:
+            self.client().request("GET", "wit/workitems/7", api_version="7.1")
+        self.assertEqual(caught.exception.status, 500)
+
+    def test_unreadable_2xx_body_is_ado_error(self):
+        self.fake.on("GET", r"/wit/workitems", b"{not json")
+        with self.assertRaises(ado_bug.AdoError) as caught:
+            self.client().request("GET", "wit/workitems/7", api_version="7.1")
+        self.assertEqual(caught.exception.status, 200)
+        self.assertIn("unreadable body on GET wit/workitems/7", str(caught.exception))
+
+    def test_definitely_rejected_classification(self):
+        rejected = (203, 302, 400, 401, 404, 409)
+        unknown = (500, 503, 408, 429, 200)
+        for status in rejected:
+            self.assertTrue(ado_bug.AdoError(status, "x").definitely_rejected, status)
+        for status in unknown:
+            self.assertFalse(ado_bug.AdoError(status, "x").definitely_rejected, status)
+
+    def test_unopened_connection_is_rejected_lost_connection_is_not(self):
+        self.fake.on("GET", r"/wit/workitems", urllib.error.URLError("refused"))
+        with self.assertRaises(ado_bug.AdoError) as refused:
+            self.client().request("GET", "wit/workitems/7", api_version="7.1")
+        self.assertEqual(refused.exception.status, 0)
+        self.assertTrue(refused.exception.definitely_rejected)
+        self.fake.on("GET", r"/wit/workitems", http.client.RemoteDisconnected("closed"))
+        with self.assertRaises(ado_bug.AdoError) as lost:
+            self.client().request("GET", "wit/workitems/7", api_version="7.1")
+        self.assertFalse(lost.exception.definitely_rejected)
+
+    def test_empty_bug_states_is_an_error(self):
+        self.fake.on("GET", r"/workitemtypes/Bug/states", {"value": []})
+        with self.assertRaises(ado_bug.AdoError) as caught:
+            ado_bug.state_categories(self.client())
+        self.assertIn("no Bug states", str(caught.exception))
+
     def test_redirect_is_refused_and_auth_not_forwarded(self):
         hits = []
 
@@ -634,6 +706,7 @@ class WriteCommandTests(AdoTestCase):
         self.fake.on("GET", r"/wit/workItems/900/comments/33\?",
                      {"id": 33, "text": html_file.read_text(encoding="utf-8")})
         self.fake.on("PATCH", r"/wit/workitems/900\?", {"id": 900})
+        self.fake.on("GET", r"/wit/workItems/900/comments\?", {"totalCount": 1, "comments": []})
         code, _, _ = self.run_main("comment", *ORG, "--id", "900", "--file", str(html_file), "--related", "101")
         self.assertEqual(code, 0)
         self.assertIn("api-version=7.1-preview.4", [r["url"] for r in self.posts()][0])
@@ -645,11 +718,14 @@ class WriteCommandTests(AdoTestCase):
         ado_bug.upsert_entry(self.home, entry(901, kind="filed"))
         self.fake.on("GET", r"/wit/workitems\?", {"value": [item(901, relations=[])]})
         self.fake.on("POST", r"/wit/workItems/901/comments\?", {"id": 34})
+        self.fake.on("GET", r"/wit/workItems/901/comments\?", {"totalCount": 4, "comments": []})
         self.fake.on("GET", r"/wit/workItems/901/comments/34\?",
                      {"id": 34, "text": html_file.read_text(encoding="utf-8")})
         self.run_main("comment", *ORG, "--id", "901", "--file", str(html_file))
         kinds = {e["id"]: e["kind"] for e in ado_bug.read_ledger(self.home)}
         self.assertEqual(kinds["901"], "filed")
+        row = {e["id"]: e for e in ado_bug.read_ledger(self.home)}["901"]
+        self.assertEqual((row["comments"], row["state"], row["pbi"]), ("4", "New", "101"))
 
     def test_comment_readback_missing_link_exits_4(self):
         html_file = self.home / "comment.html"
@@ -657,10 +733,171 @@ class WriteCommandTests(AdoTestCase):
         self.fake.on("GET", r"/wit/workitems\?", {"value": [item(900)]})
         self.fake.on("POST", r"/wit/workItems/900/comments\?", {"id": 33})
         self.fake.on("GET", r"/wit/workItems/900/comments/33\?", {"id": 33, "text": "<p>See this</p>"})
+        self.fake.on("GET", r"/wit/workItems/900/comments\?", {"totalCount": 1, "comments": []})
         code, _, err = self.run_main("comment", *ORG, "--id", "900", "--file", str(html_file))
         self.assertEqual(code, 4)
         self.assertIn("link", err)
-        self.assertEqual(ado_bug.read_ledger(self.home), [])
+        self.assertEqual([e["id"] for e in ado_bug.read_ledger(self.home)], ["900"])
+
+    def attempt_marker(self, path):
+        return "create_attempted" in json.loads(path.read_text(encoding="utf-8"))
+
+    def test_create_prints_id_when_every_later_step_fails(self):
+        self.route_create()
+        path = self.write_draft()
+        real_write = ado_bug._write_draft
+        writes = []
+
+        def flaky_write(target, d):
+            writes.append(d)
+            if "created_id" in d:
+                raise OSError("disk full")
+            real_write(target, d)
+
+        with mock.patch.object(ado_bug, "_write_draft", flaky_write), \
+                mock.patch.object(ado_bug, "upsert_entry", side_effect=OSError("locked")):
+            code, out, err = self.run_main("create", *ORG, "--draft", str(path))
+        self.assertEqual(code, 4)
+        self.assertIn("501 https://dev.azure.com/contoso/Widgets/_workitems/edit/501", out)
+        self.assertIn("IS filed", err)
+        self.assertIn("draft", err)
+        self.assertIn("ledger", err)
+
+    def test_create_non_ado_readback_failure_exits_4_with_id(self):
+        d = draft()
+        self.fake.on("POST", r"/wit/workitems/\$Bug\?", {"id": 501, "fields": {}})
+        self.fake.on("GET", r"/wit/workitems\?", ValueError("boom"))
+        code, out, err = self.run_main("create", *ORG, "--draft", str(self.write_draft(d)))
+        self.assertEqual(code, 4)
+        self.assertIn("501", out)
+        self.assertIn("read-back", err)
+        self.assertEqual(ado_bug.read_ledger(self.home)[0]["kind"], "verify-mismatch")
+
+    def test_create_server_errors_and_throttling_stay_unknown(self):
+        for status in (500, 408, 429):
+            with self.subTest(status=status):
+                self.fake.on("POST", r"/wit/workitems/\$Bug\?", {"message": "x"}, status=status)
+                path = self.write_draft()
+                code, _, err = self.run_main("create", *ORG, "--draft", str(path))
+                self.assertEqual(code, 6)
+                self.assertIn("outcome unknown", err)
+                self.assertTrue(self.attempt_marker(path))
+
+    def test_create_definite_rejections_clear_the_marker(self):
+        redirect = urllib.error.HTTPError("u", 302, "Found", {"Location": "https://login.example.test/_signin"},
+                                          io.BytesIO(b""))
+        cases = {"401": ({"message": "no"}, 401), "403": ({"message": "no"}, 403),
+                 "redirect": (redirect, 302), "unopened": (urllib.error.URLError("refused"), 200)}
+        for name, (payload, status) in cases.items():
+            with self.subTest(name=name):
+                self.fake.on("POST", r"/wit/workitems/\$Bug\?", payload, status=status)
+                path = self.write_draft()
+                code, _, _ = self.run_main("create", *ORG, "--draft", str(path))
+                self.assertEqual(code, 5)
+                self.assertFalse(self.attempt_marker(path))
+
+    def test_create_lost_connection_after_send_stays_unknown(self):
+        self.fake.on("POST", r"/wit/workitems/\$Bug\?", http.client.RemoteDisconnected("closed"))
+        path = self.write_draft()
+        code, _, _ = self.run_main("create", *ORG, "--draft", str(path))
+        self.assertEqual(code, 6)
+        self.assertTrue(self.attempt_marker(path))
+
+    def test_create_unreadable_response_body_stays_unknown(self):
+        self.fake.on("POST", r"/wit/workitems/\$Bug\?", b"{truncated")
+        path = self.write_draft()
+        code, _, _ = self.run_main("create", *ORG, "--draft", str(path))
+        self.assertEqual(code, 6)
+        self.assertTrue(self.attempt_marker(path))
+
+    def test_create_bad_relation_id_leaves_no_marker_and_posts_nothing(self):
+        for bad in (draft(related=["abc"]), draft(related=[], parent="x1")):
+            path = self.write_draft(bad)
+            code, _, _ = self.run_main("create", *ORG, "--draft", str(path))
+            self.assertEqual((code, self.posts()), (1, []))
+            self.assertFalse(self.attempt_marker(path))
+
+    def test_update_accepts_digit_string_created_id_and_refuses_junk(self):
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [readback(draft())]})
+        self.fake.on("PATCH", r"/wit/workitems/501\?", {"id": 501})
+        self.fake.on("GET", r"/wit/workItems/501/comments\?", {"totalCount": 0, "comments": []})
+        code, _, _ = self.run_main("update", *ORG, "--id", "501", "--draft",
+                                   str(self.write_draft(draft(created_id="501"))))
+        self.assertEqual(code, 0)
+        patches = len([r for r in self.fake.requests if r["method"] == "PATCH"])
+        for junk in ("abc", "", [501], None, 502):
+            code, _, err = self.run_main("update", *ORG, "--id", "501", "--draft",
+                                         str(self.write_draft(draft(created_id=junk))))
+            self.assertEqual(code, 1, junk)
+        self.assertEqual(len([r for r in self.fake.requests if r["method"] == "PATCH"]), patches)
+
+    def test_update_without_ledger_row_writes_full_row(self):
+        commented = readback(draft())
+        commented["fields"]["System.CommentCount"] = 3
+        commented["fields"]["System.AssignedTo"] = {"displayName": "Pat Doe"}
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [commented]})
+        self.fake.on("PATCH", r"/wit/workitems/501\?", {"id": 501})
+        code, _, _ = self.run_main("update", *ORG, "--id", "501", "--draft",
+                                   str(self.write_draft(draft(created_id=501))))
+        self.assertEqual(code, 0)
+        row = ado_bug.read_ledger(self.home)[0]
+        self.assertEqual((row["area"], row["pbi"], row["filed"], row["comments"], row["assigned"]),
+                         ("Widgets\\Payments", "101", ado_bug._today(), "3", "yes"))
+        self.assertNotIn("Pat Doe", (self.home / "filed.md").read_text(encoding="utf-8"))
+
+    def test_update_later_failure_prints_id_and_exits_4(self):
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [readback(draft())]})
+        self.fake.on("PATCH", r"/wit/workitems/501\?", {"id": 501})
+        with mock.patch.object(ado_bug, "upsert_entry", side_effect=OSError("locked")):
+            code, out, err = self.run_main("update", *ORG, "--id", "501", "--draft",
+                                           str(self.write_draft(draft(created_id=501))))
+        self.assertEqual(code, 4)
+        self.assertIn("501 https://dev.azure.com/contoso/Widgets/_workitems/edit/501", out)
+        self.assertIn("ledger", err)
+
+    def route_comment(self, id=900, posted=33, thread_total=2, stored_text=None, target=None):
+        self.html_file = self.home / "comment.html"
+        self.html_file.write_text(f'<p>Same failure: <a href="{PERMALINK}">RetryPolicy.cs</a></p>', encoding="utf-8")
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [target or item(id)]})
+        self.fake.on("POST", rf"/wit/workItems/{id}/comments\?", {"id": posted})
+        self.fake.on("GET", rf"/wit/workItems/{id}/comments\?", {"totalCount": thread_total, "comments": []})
+        self.fake.on("GET", rf"/wit/workItems/{id}/comments/{posted}\?",
+                     {"id": posted, "text": stored_text or self.html_file.read_text(encoding="utf-8")})
+
+    def test_comment_follow_up_failures_print_id_ledger_row_and_exit_4(self):
+        cases = {"stored comment GET": lambda: self.fake.on("GET", r"/comments/33\?", {"message": "x"}, status=500),
+                 "related PATCH": lambda: self.fake.on("PATCH", r"/wit/workitems/900\?", {"message": "x"},
+                                                       status=500)}
+        for name, break_it in cases.items():
+            with self.subTest(name=name):
+                (self.home / "filed.md").unlink(missing_ok=True)
+                self.route_comment()
+                break_it()
+                code, out, err = self.run_main("comment", *ORG, "--id", "900", "--file", str(self.html_file),
+                                               "--related", "101")
+                self.assertEqual(code, 4)
+                self.assertIn("comment 33 on https://dev.azure.com/contoso/Widgets/_workitems/edit/900", out)
+                self.assertIn("IS posted", err)
+                self.assertEqual([e["id"] for e in ado_bug.read_ledger(self.home)], ["900"])
+
+    def test_comment_seeds_comment_count_and_assignment(self):
+        assigned = item(900)
+        assigned["fields"]["System.AssignedTo"] = {"displayName": "Pat Doe"}
+        self.route_comment(thread_total=5, target=assigned)
+        code, _, _ = self.run_main("comment", *ORG, "--id", "900", "--file", str(self.html_file))
+        self.assertEqual(code, 0)
+        row = ado_bug.read_ledger(self.home)[0]
+        self.assertEqual((row["comments"], row["assigned"], row["kind"]), ("5", "yes", "commented"))
+        self.assertIn("$top=1", [u for u in self.fake.urls("GET") if re.search(r"/900/comments\?", u)][0])
+
+    def test_comment_on_existing_row_refreshes_only_comments_and_assigned(self):
+        ado_bug.upsert_entry(self.home, entry(900, kind="filed", comments="0", assigned="no", note="keep"))
+        assigned = item(900)
+        assigned["fields"]["System.AssignedTo"] = {"displayName": "Pat Doe"}
+        self.route_comment(thread_total=7, target=assigned)
+        self.run_main("comment", *ORG, "--id", "900", "--file", str(self.html_file))
+        row = ado_bug.read_ledger(self.home)[0]
+        self.assertEqual((row["kind"], row["note"], row["comments"], row["assigned"]), ("filed", "keep", "7", "yes"))
 
 
 def comments(*pairs):

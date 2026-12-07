@@ -63,7 +63,7 @@ it, or pass it on a command line.
 | `iteration --org O --project P --team T` | team's current sprint | 0, 1 unknown team |
 | `create --org O --project P --draft D` | file, read back, ledger | 0, 1 refused, 4 mismatch, 6 outcome unknown |
 | `update --org O --project P --id N --draft D` | correct the bug this draft created | 0, 1 refused, 4 |
-| `comment --org O --project P --id N --file F [--related PBI]` | comment on a match | 0, 1 lint errors, 4 |
+| `comment --org O --project P --id N --file F [--related PBI]` | comment on a match | 0, 1 lint errors, 4 posted but a follow-up failed, 5 |
 | `status` | movement on every tracked bug | 0 |
 
 Exit 2 is a usage error or a missing PAT; 5 is an ADO HTTP or auth error.
@@ -93,6 +93,8 @@ Matches with `customer_reported: true` count as duplicates like any other.
 - Open match: draft a comment that adds the new evidence; `comment
   --related <PBI>` adds the Related link. The user picks comment or file new
   at the gate.
+  After `comment` exits 4 or 5, read the bug's comments before any rerun;
+  never rerun it blindly.
 - Closed match: file new, with a Related link to the old bug, framed as a
   possible regression.
 

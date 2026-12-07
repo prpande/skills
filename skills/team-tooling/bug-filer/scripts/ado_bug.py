@@ -200,9 +200,18 @@ class CliExit(Exception):
 
 
 class AdoError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, *, unopened: bool = False):
         super().__init__(message)
         self.status = status
+        self.unopened = unopened
+
+    @property
+    def definitely_rejected(self) -> bool:
+        """True when the request provably changed nothing on the server."""
+        if self.status == 0:
+            return self.unopened
+        return self.status == 203 or 300 <= self.status < 400 or (
+            400 <= self.status < 500 and self.status not in (408, 429))
 
 
 class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
@@ -234,7 +243,7 @@ class AdoClient:
                 team: str | None = None, params: dict | None = None) -> dict:
         url = self.url(path, api_version=api_version, project_scoped=project_scoped, team=team, params=params)
         data = json.dumps(body).encode() if body is not None else None
-        headers = {"Authorization": self._auth, "Accept": "application/json"}
+        headers = {"Authorization": self._auth, "Accept": "application/json", "X-TFS-FedAuthRedirect": "Suppress"}
         if data is not None:
             headers["Content-Type"] = content_type
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -244,22 +253,32 @@ class AdoClient:
         except urllib.error.HTTPError as e:
             raise AdoError(e.code, _http_error_message(e, method, path)) from None
         except urllib.error.URLError as e:
-            raise AdoError(0, f"ADO unreachable on {method} {path}: {e.reason}") from None
+            raise AdoError(0, f"ADO unreachable on {method} {path}: {e.reason}", unopened=True) from None
         except (OSError, http.client.HTTPException) as e:
             raise AdoError(0, f"ADO connection lost on {method} {path}: {type(e).__name__}") from None
         if "json" not in (response.headers.get("Content-Type") or ""):
             raise AdoError(response.status, AUTH_FAILED.format(status=response.status))
-        return json.loads(raw) if raw else {}
+        try:
+            return json.loads(raw) if raw else {}
+        except ValueError:
+            raise AdoError(response.status or 0, f"ADO returned an unreadable body on {method} {path}") from None
+
+
+def _is_signin(location: str | None) -> bool:
+    parsed = urlsplit(location or "")
+    return "login." in (parsed.hostname or "") or "/_signin" in parsed.path
 
 
 def _http_error_message(e: urllib.error.HTTPError, method: str, path: str) -> str:
     if 300 <= e.code < 400:
+        if _is_signin((e.headers or {}).get("Location")):
+            return AUTH_FAILED.format(status=e.code)
         return f"unexpected redirect from ADO (HTTP {e.code}) on {method} {path}"
     if e.code in (401, 203):
         return AUTH_FAILED.format(status=e.code)
     try:
         detail = json.loads(e.read()).get("message", "")
-    except (ValueError, AttributeError):
+    except (ValueError, AttributeError, OSError, http.client.HTTPException):
         detail = ""
     return f"ADO HTTP {e.code} on {method} {path}: {detail}".rstrip(": ")
 
@@ -434,7 +453,10 @@ def summarize(item: dict) -> dict:
 
 def state_categories(client: AdoClient) -> dict[str, str]:
     result = client.request("GET", "wit/workitemtypes/Bug/states", api_version=API_VERSIONS["states"])
-    return {s["name"]: s["category"] for s in result.get("value", [])}
+    states = {s["name"]: s["category"] for s in result.get("value", [])}
+    if not states:
+        raise AdoError(0, "ADO returned no Bug states; cannot tell open bugs from closed ones")
+    return states
 
 
 def _date(value: str | None) -> datetime.date | None:
@@ -515,10 +537,19 @@ def _current_relations(item: dict) -> set[tuple[str, int | None]]:
     return {(r.get("rel"), _relation_id(r)) for r in item.get("relations") or []}
 
 
+def _stale_parent_removals(draft: dict, item: dict) -> list[dict]:
+    if not draft.get("parent"):
+        return []
+    wanted = int(draft["parent"])
+    stale = [index for index, r in enumerate(item.get("relations") or [])
+             if r.get("rel") == PARENT and _relation_id(r) != wanted]
+    return [{"op": "remove", "path": f"/relations/{index}"} for index in sorted(stale, reverse=True)]
+
+
 def build_update_patch(draft: dict, item: dict) -> list[dict]:
     have = _current_relations(item)
-    return _field_ops(draft, "replace") + [_relation_op(draft["org"], rel, i)
-                                           for rel, i in _wanted_relations(draft) if (rel, i) not in have]
+    return (_field_ops(draft, "replace") + _stale_parent_removals(draft, item)
+            + [_relation_op(draft["org"], rel, i) for rel, i in _wanted_relations(draft) if (rel, i) not in have])
 
 
 def _missing_in_order(wanted: list[str], have: list[str]) -> list[str]:
@@ -659,21 +690,56 @@ def _new_entry(args, id: int, **values) -> dict:
     return _entry(args, id, **{"filed": _today(), "comments": 0, "assigned": "no", "note": "", **values})
 
 
+def _has_entry(args, id: int) -> bool:
+    key = (args.org.lower(), args.project.lower(), str(id))
+    return any(_ledger_key(e) == key for e in read_ledger(bug_filer_home()))
+
+
 def _verified(diffs: list[str]) -> dict:
     return {"kind": "verify-mismatch" if diffs else "filed", "note": "; ".join(diffs)}
 
 
-def _report(args, id: int, diffs: list[str]) -> int:
-    print(f"{id} {_edit_url(args.org, args.project, id)}")
+def _announce(args, id: int) -> None:
+    print(f"{id} {_edit_url(args.org, args.project, id)}", flush=True)
+
+
+def _reason(e: Exception) -> str:
+    return str(e) if isinstance(e, AdoError) else type(e).__name__
+
+
+def _later(failures: list[str], what: str, step):
+    try:
+        return step()
+    except Exception as e:  # noqa: BLE001
+        failures.append(f"{what} failed: {_reason(e)}")
+        return None
+
+
+def _conclude(done: str, diffs: list[str], failures: list[str]) -> int:
     for diff in diffs:
         print(f"MISMATCH: {diff}", file=sys.stderr)
-    return 4 if diffs else 0
+    for failure in failures:
+        print(f"{done}; {failure}", file=sys.stderr)
+    return 4 if diffs or failures else 0
 
 
-def _record(args, id: int, draft: dict, diffs: list[str], state: str = "") -> int:
+def _comment_total(client: AdoClient, id: int) -> int:
+    found = client.request("GET", f"wit/workItems/{id}/comments", api_version=API_VERSIONS["comments"],
+                           params={"$top": 1})
+    return found.get("totalCount", len(found.get("comments", [])))
+
+
+def _seen_columns(client: AdoClient, item: dict) -> dict:
+    fields = item.get("fields", {})
+    count = fields.get("System.CommentCount")
+    return {"state": fields.get("System.State", ""),
+            "comments": count if count is not None else _comment_total(client, item["id"]),
+            "assigned": "yes" if fields.get("System.AssignedTo") else "no"}
+
+
+def _record(args, id: int, draft: dict, diffs: list[str], state: str = "") -> None:
     upsert_entry(bug_filer_home(), _new_entry(args, id, area=draft["area"], pbi=draft.get("pbi"), state=state,
                                               **_verified(diffs)))
-    return _report(args, id, diffs)
 
 
 def _refuse_on_errors(refused: str, errors: list[str]) -> None:
@@ -688,6 +754,13 @@ def _check_draft(args, draft: dict, refused: str) -> None:
     _refuse_on_errors(refused, validate_draft(draft))
 
 
+def _created_id(draft: dict) -> int | None:
+    value = draft.get("created_id")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return int(value) if isinstance(value, str) and value.isdigit() else None
+
+
 def cmd_create(args) -> int:
     path = pathlib.Path(args.draft)
     draft = _read_draft(path)
@@ -698,37 +771,66 @@ def cmd_create(args) -> int:
         raise CliExit(1, f"an earlier create of this draft ({draft['create_attempted']}) may have filed it; "
                          "search for the title, then remove create_attempted from the draft to retry")
     client = make_client(args.org, args.project)
+    try:
+        patch = build_create_patch(draft)
+    except ValueError:
+        raise CliExit(1, "draft not filed: related and parent must be work item ids") from None
     _write_draft(path, {**draft, "create_attempted": datetime.datetime.now().isoformat(timespec="seconds")})
     try:
         created = client.request("POST", "wit/workitems/$Bug", api_version=API_VERSIONS["workitems"],
-                                 body=build_create_patch(draft), content_type="application/json-patch+json")
+                                 body=patch, content_type="application/json-patch+json")
     except AdoError as e:
-        if 400 <= e.status < 500:
+        if e.definitely_rejected:
             _write_draft(path, draft)
             raise
         raise CliExit(6, f"create outcome unknown: {e}; search for the title before any retry") from None
     id = created["id"]
-    _write_draft(path, {**draft, "created_id": id})
+    _announce(args, id)
+    failures: list[str] = []
+    _later(failures, "draft update with created_id", lambda: _write_draft(path, {**draft, "created_id": id}))
+    state = ""
     try:
         item = _readback(client, id)
-    except AdoError as e:
-        return _record(args, id, draft, [f"read-back did not complete: {e}"])
-    return _record(args, id, draft, diff_readback(draft, item), item["fields"].get("System.State", ""))
+        diffs = diff_readback(draft, item)
+        state = item["fields"].get("System.State", "")
+    except Exception as e:  # noqa: BLE001
+        diffs = [f"read-back did not complete: {_reason(e)}"]
+    _later(failures, "ledger write", lambda: _record(args, id, draft, diffs, state))
+    return _conclude(f"bug {id} IS filed", diffs, failures)
 
 
 def cmd_update(args) -> int:
     draft = _read_draft(pathlib.Path(args.draft))
     _check_draft(args, draft, "bug not updated")
-    if draft.get("created_id") != args.id:
-        raise CliExit(1, f"draft was filed as {draft.get('created_id')}, not {args.id}; update only the bug "
+    created_id = _created_id(draft)
+    if created_id is None:
+        raise CliExit(1, f"draft has no usable created_id ({draft.get('created_id')!r}); update only the bug "
                          "this draft created")
+    if created_id != args.id:
+        raise CliExit(1, f"draft was filed as {created_id}, not {args.id}; update only the bug this draft created")
     client = make_client(args.org, args.project)
     _patch(client, args.id, build_update_patch(draft, _readback(client, args.id)))
-    item = _readback(client, args.id)
-    diffs = diff_readback(draft, item)
-    upsert_entry(bug_filer_home(), _entry(args, args.id, state=item["fields"].get("System.State", ""),
-                                          **_verified(diffs)))
-    return _report(args, args.id, diffs)
+    _announce(args, args.id)
+    failures: list[str] = []
+    item = None
+    try:
+        item = _readback(client, args.id)
+        diffs = diff_readback(draft, item)
+    except Exception as e:  # noqa: BLE001
+        diffs = [f"read-back did not complete: {_reason(e)}"]
+
+    def write_row() -> None:
+        if _has_entry(args, args.id):
+            state = {"state": item["fields"].get("System.State", "")} if item else {}
+            entry = _entry(args, args.id, **state, **_verified(diffs))
+        else:
+            columns = _seen_columns(client, item) if item else {}
+            entry = _new_entry(args, args.id, area=draft["area"], pbi=draft.get("pbi"), **columns,
+                               **_verified(diffs))
+        upsert_entry(bug_filer_home(), entry)
+
+    _later(failures, "ledger write", write_row)
+    return _conclude(f"bug {args.id} IS updated", diffs, failures)
 
 
 def cmd_comment(args) -> int:
@@ -738,20 +840,34 @@ def cmd_comment(args) -> int:
     target = _readback(client, args.id)
     posted = client.request("POST", f"wit/workItems/{args.id}/comments", api_version=API_VERSIONS["comments"],
                             body={"text": text})
-    stored = client.request("GET", f"wit/workItems/{args.id}/comments/{posted['id']}",
-                            api_version=API_VERSIONS["comments"])
-    missing = _missing_markup(text, stored.get("text") or "")
-    if args.related and (RELATED, args.related) not in _current_relations(target):
-        _patch(client, args.id, [_relation_op(args.org, RELATED, args.related)])
-    if missing:
-        print("MISMATCH: comment missing " + ", ".join(missing), file=sys.stderr)
-        return 4
+    print(f"comment {posted['id']} on {_edit_url(args.org, args.project, args.id)}", flush=True)
     fields = target.get("fields", {})
-    upsert_entry(bug_filer_home(), _new_entry(args, args.id, kind="commented", area=fields.get("System.AreaPath"),
-                                              pbi=args.related, state=fields.get("System.State")),
-                 only_if_absent=True)
-    print(f"comment {posted['id']} on {_edit_url(args.org, args.project, args.id)}")
-    return 0
+    failures: list[str] = []
+    diffs: list[str] = []
+
+    def write_row() -> None:
+        columns = {"comments": _comment_total(client, args.id),
+                   "assigned": "yes" if fields.get("System.AssignedTo") else "no"}
+        if _has_entry(args, args.id):
+            entry = {"org": args.org, "project": args.project, "id": args.id, **columns}
+        else:
+            entry = _new_entry(args, args.id, kind="commented", area=fields.get("System.AreaPath"),
+                               pbi=args.related, state=fields.get("System.State"), **columns)
+        upsert_entry(bug_filer_home(), entry)
+
+    def check_stored() -> None:
+        stored = client.request("GET", f"wit/workItems/{args.id}/comments/{posted['id']}",
+                                api_version=API_VERSIONS["comments"])
+        missing = _missing_markup(text, stored.get("text") or "")
+        if missing:
+            diffs.append("comment missing " + ", ".join(missing))
+
+    _later(failures, "ledger write", write_row)
+    _later(failures, "comment read-back", check_stored)
+    if args.related and (RELATED, args.related) not in _current_relations(target):
+        _later(failures, "Related link", lambda: _patch(client, args.id,
+                                                       [_relation_op(args.org, RELATED, args.related)]))
+    return _conclude(f"comment {posted['id']} IS posted", diffs, failures)
 
 
 BLOCK_BREAK = re.compile(r"<(?:/?p|/?div|br|/?li)[^>]*>|\n", re.I)
