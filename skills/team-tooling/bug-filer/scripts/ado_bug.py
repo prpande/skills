@@ -99,7 +99,7 @@ def parse_html(html: str) -> Parsed:
     return collector.parsed
 
 
-def _urls(html: str, parsed: Parsed) -> list[str]:
+def _urls(parsed: Parsed) -> list[str]:
     seen: list[str] = []
     for url in parsed.links + TEXT_URL.findall(parsed.text):
         if url not in seen:
@@ -147,12 +147,12 @@ def lint(html: str) -> LintResult:
     parsed = parse_html(html)
     result = LintResult()
 
-    dash = DASH.search(parsed.text) or DASH.search(html)
+    source = parsed.text if DASH.search(parsed.text) else html
+    dash = DASH.search(source)
     if dash:
-        source = parsed.text if DASH.search(parsed.text) else html
         result.errors.append(f'em or en dash: "{_snippet(source, dash.start(), dash.end())}"')
 
-    for url in _urls(html, parsed):
+    for url in _urls(parsed):
         ref = GITHUB_REF.match(url)
         if ref and not SHA40.match(ref.group(1)):
             result.errors.append(f"github link not at a 40-character SHA: {url}")
@@ -188,6 +188,7 @@ def cmd_lint(args) -> int:
 
 API_VERSIONS = {"workitems": "7.1", "wiql": "7.1", "states": "7.1", "iterations": "7.1",
                 "comments": "7.1-preview.4"}
+ADO_HOST = "https://dev.azure.com"
 BATCH_LIMIT = 200
 CLOSED_CATEGORIES = ("Completed", "Removed")
 AUTH_FAILED = "ADO auth failed (HTTP {status}); check AZURE_DEVOPS_EXT_PAT"
@@ -219,7 +220,7 @@ class AdoClient:
     def __init__(self, org: str, project: str, pat: str, opener=None):
         self.org = org
         self.project = project
-        self.base_host = "https://dev.azure.com"
+        self.base_host = ADO_HOST
         self._auth = "Basic " + base64.b64encode(f":{pat}".encode()).decode()
         self._open = opener or _default_open()
 
@@ -270,8 +271,8 @@ def pat_from_env() -> str:
     return pat
 
 
-def make_client(args) -> AdoClient:
-    return AdoClient(args.org, args.project, pat_from_env(), opener=_OPENER)
+def make_client(org: str, project: str, pat: str | None = None) -> AdoClient:
+    return AdoClient(org, project, pat or pat_from_env(), opener=_OPENER)
 
 
 def bug_filer_home() -> pathlib.Path:
@@ -333,14 +334,14 @@ def write_ledger(home: pathlib.Path, entries: list[dict]) -> None:
     lines = ["# bug-filer ledger", "", "| " + " | ".join(LEDGER_COLUMNS) + " |",
              "|" + "---|" * len(LEDGER_COLUMNS)]
     lines += ["| " + " | ".join(_cell(e.get(c)) for c in LEDGER_COLUMNS) + " |" for e in entries]
-    temp = home / (LEDGER_FILE + ".tmp")
+    _atomic_write(home / LEDGER_FILE, "\n".join(lines) + "\n")
+
+
+def _atomic_write(path: pathlib.Path, text: str) -> None:
+    temp = path.with_name(path.name + ".tmp")
     with open(temp, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(lines) + "\n")
-    os.replace(temp, home / LEDGER_FILE)
-
-
-def _stringify(entry: dict) -> dict:
-    return {k: "" if v is None else str(v) for k, v in entry.items()}
+        f.write(text)
+    os.replace(temp, path)
 
 
 def _ledger_key(entry: dict) -> tuple[str, str, str]:
@@ -355,10 +356,10 @@ def upsert_entry(home: pathlib.Path, entry: dict, *, only_if_absent: bool = Fals
         for index, existing in enumerate(entries):
             if _ledger_key(existing) == key:
                 if not only_if_absent:
-                    entries[index] = {**existing, **_stringify(entry)}
+                    entries[index] = {**existing, **entry}
                     write_ledger(home, entries)
                 return
-        entries.append(_stringify(entry))
+        entries.append(entry)
         write_ledger(home, entries)
 
 
@@ -488,9 +489,9 @@ def _field_value(draft: dict, key: str):
     return "; ".join(draft[key]) if key == "tags" else draft[key]
 
 
-def _relation_op(draft: dict, rel: str, target: int) -> dict:
+def _relation_op(org: str, rel: str, target: int) -> dict:
     return {"op": "add", "path": "/relations/-",
-            "value": {"rel": rel, "url": f"https://dev.azure.com/{draft['org']}/_apis/wit/workItems/{target}"}}
+            "value": {"rel": rel, "url": f"{ADO_HOST}/{org}/_apis/wit/workItems/{target}"}}
 
 
 def _wanted_relations(draft: dict) -> list[tuple[str, int]]:
@@ -506,7 +507,7 @@ def _field_ops(draft: dict, op: str) -> list[dict]:
 
 
 def build_create_patch(draft: dict) -> list[dict]:
-    return _field_ops(draft, "add") + [_relation_op(draft, rel, i) for rel, i in _wanted_relations(draft)]
+    return _field_ops(draft, "add") + [_relation_op(draft["org"], rel, i) for rel, i in _wanted_relations(draft)]
 
 
 def _current_relations(item: dict) -> set[tuple[str, int | None]]:
@@ -515,7 +516,7 @@ def _current_relations(item: dict) -> set[tuple[str, int | None]]:
 
 def build_update_patch(draft: dict, item: dict) -> list[dict]:
     have = _current_relations(item)
-    return _field_ops(draft, "replace") + [_relation_op(draft, rel, i)
+    return _field_ops(draft, "replace") + [_relation_op(draft["org"], rel, i)
                                            for rel, i in _wanted_relations(draft) if (rel, i) not in have]
 
 
@@ -527,6 +528,12 @@ def _missing_in_order(wanted: list[str], have: list[str]) -> list[str]:
         except ValueError:
             missing.append(value)
     return missing
+
+
+def _missing_markup(wanted_html: str, stored_html: str) -> list[str]:
+    wanted, stored = parse_html(wanted_html), parse_html(stored_html)
+    headings = _missing_in_order([h for h, _ in wanted.sections], [h for h, _ in stored.sections])
+    return [f"heading {h}" for h in headings] + [f"link {u}" for u in _missing_in_order(wanted.links, stored.links)]
 
 
 def diff_readback(draft: dict, item: dict) -> list[str]:
@@ -543,12 +550,9 @@ def diff_readback(draft: dict, item: dict) -> list[str]:
     missing_relations = set(_wanted_relations(draft)) - _current_relations(item)
     if missing_relations:
         diffs.append(f"relations missing: {sorted(missing_relations)}")
-    wanted, stored = parse_html(draft["repro_steps_html"]), parse_html(fields.get(FIELDS["repro_steps_html"]) or "")
-    missing_headings = _missing_in_order([h for h, _ in wanted.sections], [h for h, _ in stored.sections])
-    missing_links = _missing_in_order(wanted.links, stored.links)
-    if missing_headings or missing_links:
-        diffs.append("ReproSteps missing " + ", ".join(
-            [f"heading {h}" for h in missing_headings] + [f"link {u}" for u in missing_links]))
+    missing = _missing_markup(draft["repro_steps_html"], fields.get(FIELDS["repro_steps_html"]) or "")
+    if missing:
+        diffs.append("ReproSteps missing " + ", ".join(missing))
     return diffs
 
 
@@ -557,7 +561,7 @@ def _print_json(value) -> None:
 
 
 def cmd_get(args) -> int:
-    client = make_client(args)
+    client = make_client(args.org, args.project)
     items = get_items(client, [args.id])
     if not items:
         raise CliExit(1, f"work item {args.id} not found")
@@ -567,7 +571,7 @@ def cmd_get(args) -> int:
 
 def cmd_recent(args) -> int:
     config = load_config(bug_filer_home())
-    client = make_client(args)
+    client = make_client(args.org, args.project)
     query = ("SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project "
              "AND [System.WorkItemType] = 'Bug' "
              f"AND [System.AreaPath] UNDER {wiql_literal(args.area)} "
@@ -582,7 +586,7 @@ def cmd_dupes(args) -> int:
     if not args.term and not args.tag:
         raise CliExit(2, "dupes needs at least one --term or --tag")
     config = load_config(bug_filer_home())
-    client = make_client(args)
+    client = make_client(args.org, args.project)
     clauses = []
     for term in args.term:
         clauses.append(f"[System.Title] CONTAINS {wiql_literal(term)}")
@@ -599,7 +603,7 @@ def cmd_dupes(args) -> int:
 
 
 def cmd_iteration(args) -> int:
-    client = make_client(args)
+    client = make_client(args.org, args.project)
     missing = CliExit(1, f"no current iteration for team {args.team}; ask the user for the iteration")
     try:
         result = client.request("GET", "work/teamsettings/iterations", api_version=API_VERSIONS["iterations"],
@@ -622,7 +626,7 @@ def _today() -> str:
 
 
 def _edit_url(org: str, project: str, id: int) -> str:
-    return f"https://dev.azure.com/{quote(org, safe='')}/{quote(project, safe='')}/_workitems/edit/{id}"
+    return f"{ADO_HOST}/{quote(org, safe='')}/{quote(project, safe='')}/_workitems/edit/{id}"
 
 
 def _read_draft(path: pathlib.Path) -> dict:
@@ -630,7 +634,7 @@ def _read_draft(path: pathlib.Path) -> dict:
 
 
 def _write_draft(path: pathlib.Path, draft: dict) -> None:
-    path.write_text(json.dumps(draft, indent=2, ensure_ascii=False), encoding="utf-8")
+    _atomic_write(path, json.dumps(draft, indent=2, ensure_ascii=False))
 
 
 def _readback(client: AdoClient, id: int) -> dict:
@@ -645,16 +649,29 @@ def _patch(client: AdoClient, id: int, ops: list[dict]) -> None:
                    content_type="application/json-patch+json")
 
 
-def _record(args, id: int, draft: dict, diffs: list[str], state: str = "") -> int:
-    upsert_entry(bug_filer_home(), {
-        "org": args.org, "project": args.project, "id": id,
-        "kind": "verify-mismatch" if diffs else "filed", "area": draft["area"], "pbi": draft.get("pbi"),
-        "filed": _today(), "state": state, "comments": 0, "assigned": "no", "checked": _today(),
-        "note": "; ".join(diffs)})
+def _entry(args, id: int, **values) -> dict:
+    return {"org": args.org, "project": args.project, "id": id, "checked": _today(), **values}
+
+
+def _new_entry(args, id: int, **values) -> dict:
+    return _entry(args, id, **{"filed": _today(), "comments": 0, "assigned": "no", "note": "", **values})
+
+
+def _verified(diffs: list[str]) -> dict:
+    return {"kind": "verify-mismatch" if diffs else "filed", "note": "; ".join(diffs)}
+
+
+def _report(args, id: int, diffs: list[str]) -> int:
     print(f"{id} {_edit_url(args.org, args.project, id)}")
     for diff in diffs:
         print(f"MISMATCH: {diff}", file=sys.stderr)
     return 4 if diffs else 0
+
+
+def _record(args, id: int, draft: dict, diffs: list[str], state: str = "") -> int:
+    upsert_entry(bug_filer_home(), _new_entry(args, id, area=draft["area"], pbi=draft.get("pbi"), state=state,
+                                              **_verified(diffs)))
+    return _report(args, id, diffs)
 
 
 def cmd_create(args) -> int:
@@ -668,7 +685,7 @@ def cmd_create(args) -> int:
     errors = validate_draft(draft)
     if errors:
         raise CliExit(1, "draft not filed:\n" + "\n".join(f"ERROR: {e}" for e in errors))
-    client = make_client(args)
+    client = make_client(args.org, args.project)
     created = client.request("POST", "wit/workitems/$Bug", api_version=API_VERSIONS["workitems"],
                              body=build_create_patch(draft), content_type="application/json-patch+json")
     id = created["id"]
@@ -682,42 +699,33 @@ def cmd_create(args) -> int:
 
 def cmd_update(args) -> int:
     draft = _read_draft(pathlib.Path(args.draft))
-    client = make_client(args)
+    client = make_client(args.org, args.project)
     _patch(client, args.id, build_update_patch(draft, _readback(client, args.id)))
     item = _readback(client, args.id)
     diffs = diff_readback(draft, item)
-    upsert_entry(bug_filer_home(), {"org": args.org, "project": args.project, "id": args.id,
-                                    "kind": "verify-mismatch" if diffs else "filed", "note": "; ".join(diffs),
-                                    "state": item["fields"].get("System.State", ""), "checked": _today()})
-    for diff in diffs:
-        print(f"MISMATCH: {diff}", file=sys.stderr)
-    print(f"{args.id} {_edit_url(args.org, args.project, args.id)}")
-    return 4 if diffs else 0
+    upsert_entry(bug_filer_home(), _entry(args, args.id, state=item["fields"].get("System.State", ""),
+                                          **_verified(diffs)))
+    return _report(args, args.id, diffs)
 
 
 def cmd_comment(args) -> int:
     text = pathlib.Path(args.file).read_text(encoding="utf-8")
-    client = make_client(args)
+    client = make_client(args.org, args.project)
     target = _readback(client, args.id)
     posted = client.request("POST", f"wit/workItems/{args.id}/comments", api_version=API_VERSIONS["comments"],
                             body={"text": text})
     stored = client.request("GET", f"wit/workItems/{args.id}/comments/{posted['id']}",
                             api_version=API_VERSIONS["comments"])
-    wanted, got = parse_html(text), parse_html(stored.get("text") or "")
-    missing = ([f"heading {h}" for h in _missing_in_order([h for h, _ in wanted.sections],
-                                                           [h for h, _ in got.sections])]
-               + [f"link {u}" for u in _missing_in_order(wanted.links, got.links)])
+    missing = _missing_markup(text, stored.get("text") or "")
     if args.related and (RELATED, args.related) not in _current_relations(target):
-        _patch(client, args.id, [_relation_op({"org": args.org}, RELATED, args.related)])
+        _patch(client, args.id, [_relation_op(args.org, RELATED, args.related)])
     if missing:
         print("MISMATCH: comment missing " + ", ".join(missing), file=sys.stderr)
         return 4
     fields = target.get("fields", {})
-    upsert_entry(bug_filer_home(), {
-        "org": args.org, "project": args.project, "id": args.id, "kind": "commented",
-        "area": fields.get("System.AreaPath"), "pbi": args.related, "filed": _today(),
-        "state": fields.get("System.State"), "comments": 0, "assigned": "no", "checked": _today(), "note": ""},
-        only_if_absent=True)
+    upsert_entry(bug_filer_home(), _new_entry(args, args.id, kind="commented", area=fields.get("System.AreaPath"),
+                                              pbi=args.related, state=fields.get("System.State")),
+                 only_if_absent=True)
     print(f"comment {posted['id']} on {_edit_url(args.org, args.project, args.id)}")
     return 0
 
@@ -733,7 +741,7 @@ def _first_line(html: str) -> str:
     return ""
 
 
-def _status_entry(client: AdoClient, entry: dict, item: dict) -> list[str]:
+def _status_entry(home: pathlib.Path, client: AdoClient, entry: dict, item: dict) -> list[str]:
     fields = item.get("fields", {})
     id = entry["id"]
     state = fields.get("System.State", "")
@@ -742,39 +750,36 @@ def _status_entry(client: AdoClient, entry: dict, item: dict) -> list[str]:
                            params={"$top": 200, "order": "asc"})
     thread = found.get("comments", [])
     seen = int(entry.get("comments") or 0)
+    state_change = f"state {entry['state']} -> {state}" if entry.get("state") and state != entry["state"] else ""
     lines = []
-    if entry.get("state") and state != entry["state"]:
-        lines.append(f"  state {entry['state']} -> {state}")
     if assignee and entry.get("assigned") != "yes":
         lines.append(f"  assigned to {assignee}")
     for comment in thread[seen:]:
         author = (comment.get("createdBy") or {}).get("displayName", "someone")
         lines.append(f"  {author}: {_first_line(comment.get('text') or '')}")
-    upsert_entry(bug_filer_home(), {**entry, "state": state, "comments": found.get("totalCount", len(thread)),
-                                    "assigned": "yes" if assignee else "no", "checked": _today()})
-    if not lines:
+    upsert_entry(home, {**entry, "state": state, "comments": found.get("totalCount", len(thread)),
+                        "assigned": "yes" if assignee else "no", "checked": _today()})
+    if not state_change and not lines:
         return [f"#{id} no change"]
-    title = f"#{id} {fields.get('System.Title', '')}"
-    if lines[0].startswith("  state "):
-        return [f"{title}: {lines[0].strip()}"] + lines[1:]
-    return [f"{title}:"] + lines
+    return [f"#{id} {fields.get('System.Title', '')}: {state_change}".rstrip()] + lines
 
 
 def cmd_status(args) -> int:
-    entries = read_ledger(bug_filer_home())
+    home = bug_filer_home()
+    entries = read_ledger(home)
     groups: dict[tuple[str, str], list[dict]] = {}
     for e in entries:
         groups.setdefault((e["org"], e["project"]), []).append(e)
     pat = pat_from_env()
     for (org, project), group in groups.items():
-        client = AdoClient(org, project, pat, opener=_OPENER)
+        client = make_client(org, project, pat)
         categories = state_categories(client)
         tracked = [e for e in group
                    if not e.get("state") or state_category(e["state"], categories) not in CLOSED_CATEGORIES]
         items = {str(i["id"]): i for i in get_items(client, [int(e["id"]) for e in tracked])}
         for e in tracked:
             if e["id"] in items:
-                print("\n".join(_status_entry(client, e, items[e["id"]])))
+                print("\n".join(_status_entry(home, client, e, items[e["id"]])))
             else:
                 print(f"#{e['id']} not found in {org}/{project}")
     if not entries:
