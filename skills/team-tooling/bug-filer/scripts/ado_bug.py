@@ -382,6 +382,92 @@ def _under(area: str | None, candidate: str | None) -> bool:
     return c == a or c.startswith(a + "\\")
 
 
+FIELDS = {"title": "System.Title", "area": "System.AreaPath", "iteration": "System.IterationPath",
+          "severity": "Microsoft.VSTS.Common.Severity", "priority": "Microsoft.VSTS.Common.Priority",
+          "tags": "System.Tags", "repro_steps_html": "Microsoft.VSTS.TCM.ReproSteps"}
+REQUIRED_DRAFT_KEYS = ("org", "project", "title", "area", "iteration", "severity", "tags", "repro_steps_html")
+SEVERITIES = ("2 - High", "3 - Medium", "4 - Low")
+RELATED = "System.LinkTypes.Related"
+PARENT = "System.LinkTypes.Hierarchy-Reverse"
+
+
+def validate_draft(draft: dict) -> list[str]:
+    errors = [f"draft is missing {key}" for key in REQUIRED_DRAFT_KEYS if not draft.get(key)]
+    if draft.get("severity") and draft["severity"] not in SEVERITIES:
+        errors.append(f"severity must be one of {', '.join(SEVERITIES)}, not {draft['severity']}")
+    if draft.get("repro_steps_html"):
+        errors.extend(lint(draft["repro_steps_html"]).errors)
+    return errors
+
+
+def _field_value(draft: dict, key: str):
+    return "; ".join(draft[key]) if key == "tags" else draft[key]
+
+
+def _relation_op(draft: dict, rel: str, target: int) -> dict:
+    return {"op": "add", "path": "/relations/-",
+            "value": {"rel": rel, "url": f"https://dev.azure.com/{draft['org']}/_apis/wit/workItems/{target}"}}
+
+
+def _wanted_relations(draft: dict) -> list[tuple[str, int]]:
+    wanted = [(RELATED, int(i)) for i in draft.get("related") or []]
+    if draft.get("parent"):
+        wanted.append((PARENT, int(draft["parent"])))
+    return wanted
+
+
+def _field_ops(draft: dict, op: str) -> list[dict]:
+    return [{"op": op, "path": f"/fields/{ref}", "value": _field_value(draft, key)}
+            for key, ref in FIELDS.items() if draft.get(key) is not None]
+
+
+def build_create_patch(draft: dict) -> list[dict]:
+    return _field_ops(draft, "add") + [_relation_op(draft, rel, i) for rel, i in _wanted_relations(draft)]
+
+
+def _current_relations(item: dict) -> set[tuple[str, int | None]]:
+    return {(r.get("rel"), _relation_id(r)) for r in item.get("relations") or []}
+
+
+def build_update_patch(draft: dict, item: dict) -> list[dict]:
+    have = _current_relations(item)
+    return _field_ops(draft, "replace") + [_relation_op(draft, rel, i)
+                                           for rel, i in _wanted_relations(draft) if (rel, i) not in have]
+
+
+def _missing_in_order(wanted: list[str], have: list[str]) -> list[str]:
+    missing, position = [], 0
+    for value in wanted:
+        try:
+            position = have.index(value, position) + 1
+        except ValueError:
+            missing.append(value)
+    return missing
+
+
+def diff_readback(draft: dict, item: dict) -> list[str]:
+    fields = item.get("fields", {})
+    diffs = []
+    for key in ("title", "severity"):
+        if fields.get(FIELDS[key]) != draft.get(key):
+            diffs.append(f"{key}: expected {draft.get(key)!r}, got {fields.get(FIELDS[key])!r}")
+    for key in ("area", "iteration"):
+        if str(fields.get(FIELDS[key]) or "").lower() != str(draft.get(key) or "").lower():
+            diffs.append(f"{key}: expected {draft.get(key)!r}, got {fields.get(FIELDS[key])!r}")
+    if {t.lower() for t in _tags(fields)} != {t.lower() for t in draft.get("tags") or []}:
+        diffs.append(f"tags: expected {sorted(draft.get('tags') or [])}, got {sorted(_tags(fields))}")
+    missing_relations = set(_wanted_relations(draft)) - _current_relations(item)
+    if missing_relations:
+        diffs.append(f"relations missing: {sorted(missing_relations)}")
+    wanted, stored = parse_html(draft["repro_steps_html"]), parse_html(fields.get(FIELDS["repro_steps_html"]) or "")
+    missing_headings = _missing_in_order([h for h, _ in wanted.sections], [h for h, _ in stored.sections])
+    missing_links = _missing_in_order(wanted.links, stored.links)
+    if missing_headings or missing_links:
+        diffs.append("ReproSteps missing " + ", ".join(
+            [f"heading {h}" for h in missing_headings] + [f"link {u}" for u in missing_links]))
+    return diffs
+
+
 def _print_json(value) -> None:
     print(json.dumps(value, indent=2, ensure_ascii=False))
 

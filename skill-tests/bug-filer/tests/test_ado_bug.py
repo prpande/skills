@@ -137,6 +137,86 @@ class LintTests(unittest.TestCase):
         self.assertIn(b"ERROR", run.stdout)
 
 
+def draft(**overrides):
+    base = {"org": "contoso", "project": "Widgets",
+            "title": "LedgerClient: retries a 409 forever instead of surfacing the conflict",
+            "area": "Widgets\\Payments", "iteration": "Widgets", "severity": "3 - Medium", "priority": None,
+            "tags": ["LedgerClient", "security"], "repro_steps_html": GOOD,
+            "related": [101], "parent": None, "pbi": 101}
+    base.update(overrides)
+    return base
+
+
+def readback(d, **field_overrides):
+    rel_url = "https://dev.azure.com/contoso/0f0e-guid/_apis/wit/workItems/{}"
+    relations = [{"rel": "System.LinkTypes.Related", "url": rel_url.format(i)} for i in d["related"]]
+    if d.get("parent"):
+        relations.append({"rel": "System.LinkTypes.Hierarchy-Reverse", "url": rel_url.format(d["parent"])})
+    fields = {"System.Title": d["title"], "System.AreaPath": d["area"], "System.IterationPath": d["iteration"],
+              "Microsoft.VSTS.Common.Severity": d["severity"], "System.Tags": "; ".join(d["tags"]),
+              "Microsoft.VSTS.TCM.ReproSteps": d["repro_steps_html"], "System.State": "New"}
+    fields.update(field_overrides)
+    return {"id": 501, "fields": fields, "relations": relations}
+
+
+class DraftTests(unittest.TestCase):
+    def test_severity_1_rejected(self):
+        errors = ado_bug.validate_draft(draft(severity="1 - Critical"))
+        self.assertTrue(any("severity" in e.lower() for e in errors), errors)
+        self.assertEqual(ado_bug.validate_draft(draft()), [])
+
+    def test_missing_field_reported(self):
+        d = draft()
+        del d["iteration"]
+        self.assertTrue(any("iteration" in e for e in ado_bug.validate_draft(d)))
+
+    def test_lint_error_blocks_draft(self):
+        errors = ado_bug.validate_draft(draft(repro_steps_html=prose("slow — very")))
+        self.assertTrue(any("dash" in e for e in errors), errors)
+
+    def test_patch_ops(self):
+        ops = ado_bug.build_create_patch(draft())
+        by_path = {op["path"]: op for op in ops if op["path"].startswith("/fields/")}
+        self.assertEqual(by_path["/fields/System.Title"]["value"], draft()["title"])
+        self.assertEqual(by_path["/fields/System.Tags"]["value"], "LedgerClient; security")
+        self.assertNotIn("/fields/Microsoft.VSTS.Common.Priority", by_path)
+        self.assertTrue(all(op["op"] == "add" for op in ops))
+        relations = [op["value"] for op in ops if op["path"] == "/relations/-"]
+        self.assertEqual(relations, [{"rel": "System.LinkTypes.Related",
+                                      "url": "https://dev.azure.com/contoso/_apis/wit/workItems/101"}])
+
+        with_parent = ado_bug.build_create_patch(draft(parent=77, priority=2))
+        rels = [op["value"]["rel"] for op in with_parent if op["path"] == "/relations/-"]
+        self.assertIn("System.LinkTypes.Hierarchy-Reverse", rels)
+        self.assertIn("/fields/Microsoft.VSTS.Common.Priority", [op["path"] for op in with_parent])
+
+    def test_update_patch_replaces_fields_and_adds_only_missing_relations(self):
+        current = readback(draft(related=[]))
+        ops = ado_bug.build_update_patch(draft(related=[101]), current)
+        self.assertTrue(all(op["op"] == "replace" for op in ops if op["path"].startswith("/fields/")))
+        self.assertEqual(len([op for op in ops if op["path"] == "/relations/-"]), 1)
+        self.assertEqual([op for op in ado_bug.build_update_patch(draft(), readback(draft()))
+                          if op["path"] == "/relations/-"], [])
+
+    def test_readback_equal_after_ado_rewrites(self):
+        d = draft(repro_steps_html=GOOD + '<p><a href="https://x.example/a?b=1&amp;c=2">log</a></p>')
+        stored = "<div>" + d["repro_steps_html"].replace("<p>", '<p style="margin:0">') + "</div>"
+        item = readback(d, **{"System.AreaPath": d["area"].upper(), "System.Tags": "security; ledgerclient",
+                              "Microsoft.VSTS.TCM.ReproSteps": stored})
+        self.assertEqual(ado_bug.diff_readback(d, item), [])
+
+    def test_readback_differences_named(self):
+        d = draft()
+        stored = d["repro_steps_html"].replace("<h3>Impact</h3>", "<p>Impact</p>")
+        item = readback(d, **{"System.Title": "something else", "Microsoft.VSTS.TCM.ReproSteps": stored})
+        item["relations"] = []
+        diffs = ado_bug.diff_readback(d, item)
+        self.assertEqual(len(diffs), 3, diffs)
+        joined = "\n".join(diffs)
+        for word in ("title", "relations", "Impact"):
+            self.assertIn(word, joined)
+
+
 class FakeResponse:
     def __init__(self, status, payload, content_type):
         self.status = status
