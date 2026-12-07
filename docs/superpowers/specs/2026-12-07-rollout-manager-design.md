@@ -43,9 +43,11 @@ Goals:
 
 Non-goals:
 
-- A standalone daemon or OS-scheduled runner. The rollout runs in the
-  user's Claude session with its context. A dead session stops checks; it
-  never causes a step (section 8).
+- A standalone daemon or OS-scheduled runner that checks or steps. The
+  rollout runs in the user's Claude session with its context. A dead
+  session stops checks; it never causes a step (section 8). The one thing
+  outside the session is a notify-only watchdog that says a rollout is
+  unwatched (section 8.1).
 - Multivariate flags. Version one handles boolean flags whose rollout is a
   percentage on the fallthrough or on one named rule.
 - Creating flags, segments or alerts. The plan may say an alert is
@@ -71,7 +73,7 @@ Anti-goals (it works but has failed):
 | # | Decision | Choice |
 |---|---|---|
 | 1 | Who decides each step up | The user approves the plan once. The first step (1%, or the current step on takeover) calibrates the gates and needs the user's review. After calibration the skill steps by itself on clean gates up to 50%. 75%, 100%, and any step after a trip need the user's go. |
-| 2 | What runs the checks | The Claude session, with its full context. Several flags per session. No standalone runner. |
+| 2 | What runs the checks | The Claude session, with its full context. Several flags per session. No standalone runner. A notify-only OS-scheduled watchdog alerts when a rollout's heartbeat goes stale; it never checks or steps. |
 | 3 | What "healthy" means | A fixed core gate (countable unexpected 500s; latency against a control) on the endpoints the change touches, plus per-change extras written at plan time. All approved with the plan. |
 | 4 | Which flags | Backend-read and app-read. App-read is a flag kind declared in the plan that changes the control, the rollback expectations and the share ceiling. |
 | 5 | Flag-off without waiting | The narrow hard-failure grant (section 9) is written into every plan by default; the user may strike it per flag at approval. Everything else is report-only. |
@@ -124,6 +126,8 @@ skills/release-tooling/rollout-manager/
     nr_gate.py                run a rollout's gate queries, emit a verdict
     rollout_state.py          state file, windows, coverage, lease
     policy.py                 may the skill step automatically now?
+    watchdog.py               notify-only stale-heartbeat alert, run by
+                              the OS scheduler
 skill-tests/rollout-manager/
   tests/…                     unit tests per script, fakes for ldcli and
                               the newrelic CLI
@@ -442,10 +446,30 @@ re-approves.
   rollout whose heartbeat is fresh needs the owner's release or the user's
   go; a stale heartbeat (older than two cadence intervals) is reported and
   can be taken over with the user's go.
-- A dead session stops checks and steps. That is the accepted risk; the
-  reports and `status` make the gap visible.
+- A dead session stops checks and steps. The watchdog (8.1) makes that
+  visible while it happens; the reports and `status` name the gap after.
 - If the harness has no cron tool, the skill says so and the user runs
   `tick` by hand; nothing else changes.
+
+### 8.1 Watchdog
+
+- `rollout_state.py approve` adds the rollout folder to a user-level
+  registry (`~/.claude/rollout-manager/active.json`); `cleanup` and a
+  stopped rollout remove it.
+- `watchdog.py check`, run by the OS scheduler every 15 minutes, reads
+  each registered `state.json` and alerts when the lease heartbeat is
+  older than two cadence intervals of that rollout's current step. It
+  alerts once per stale episode and once more when the heartbeat
+  recovers; its own memory of what it alerted lives in the registry
+  folder, never in the rollout folder.
+- It reads only. It never runs a gate, never calls `ldcli` or
+  `newrelic`, never writes to a rollout folder.
+- The alert is an OS notification naming the flag, the heartbeat age
+  and the last check's verdict.
+- `watchdog.py install` registers the scheduled job and `uninstall`
+  removes it. `plan` offers to install it when it is missing, and
+  installs only on the user's go. On Windows the job runs `pythonw.exe`
+  so no console window opens.
 
 ## 9. Flag-off grant
 
@@ -504,6 +528,7 @@ on stdout and a short human line on stderr.
 | `nr_gate.py --config <c> --since <ms> --until <ms>` | runs the gates with section 6.6 rules; prints per-rule results and the verdict; exit per 6.5. Never touches LaunchDarkly. |
 | `rollout_state.py <sub>` | `init`, `approve` (quote and hashes), `calibrate` (quote, re-binds hashes), `windows` (due windows from `last_end`), `record-check`, `coverage`, `lease claim\|refresh\|release`, `open-trip`, `resolve-trip`. Atomic writes (temp file + rename, retry on Windows sharing errors). |
 | `policy.py --config <c> --state <s> --now <ms> --live-version <v>` | section 7; exit 0 allowed, 1 not allowed (prints why). |
+| `watchdog.py check\|install\|uninstall [--registry <dir>] [--now <ms>]` | section 8.1. `check` exits 0 with nothing stale, 1 when it alerted. The notifier is an injected callable so tests send nothing. |
 
 `skills/pr-tooling/pr-autopilot/scripts/nrql.py` already does newrelic
 CLI discovery and account resolution. Use it as the pattern; `rm_common.py`
@@ -524,7 +549,8 @@ across skill folders.
   thresholds; window splitting and uncovered windows; lease claim on a
   fresh vs stale heartbeat; every `policy.py` condition failing alone;
   config-hash change blocking automatic steps; calibration re-binding the
-  hashes.
+  hashes; the watchdog alerting once per stale episode, once on recovery,
+  and never writing to a rollout folder.
 - Fixtures contain no real account ids, keys or site ids.
 - `python scripts/validate.py` passes.
 
@@ -535,4 +561,6 @@ across skill folders.
 - The binomial tolerance in `ld_served.py` and the default sample size.
 - The harness cron tool's exact API, expiry behaviour and how `tick`
   re-arms it (verify against the live tool).
+- The OS notification mechanism per platform and the scheduler commands
+  `watchdog.py install` runs (verify on the machine).
 - Wording of the mode files, within the rules above.
