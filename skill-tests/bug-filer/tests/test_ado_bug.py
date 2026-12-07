@@ -121,6 +121,12 @@ class LintTests(unittest.TestCase):
         self.assertEqual(len(result.flags), 1, result.flags)
         self.assertEqual(ado_bug.lint(prose("the password field is required")).flags, [])
 
+    def test_shipped_template_lints_clean(self):
+        template = (SKILL / "references" / "reprosteps-template.html").read_text(encoding="utf-8")
+        result = ado_bug.lint(template)
+        self.assertEqual((result.errors, result.flags), ([], []))
+        self.assertIn("Related", [name for name, _ in ado_bug.parse_html(template).sections])
+
     def test_readback_href_entity_is_unescaped(self):
         parsed = ado_bug.parse_html('<a href="https://x.example/a?b=1&amp;c=2">x</a>')
         self.assertEqual(parsed.links, ["https://x.example/a?b=1&c=2"])
