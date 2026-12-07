@@ -100,10 +100,25 @@ class LintTests(unittest.TestCase):
                 errors = ado_bug.lint(prose(f'see <a href="{url}">this</a>')).errors
                 self.assertEqual(len(errors), 1, errors)
 
+        for url in (f"{PERMALINK}?token=abc", f"{PERMALINK}#access_token=abc"):
+            with self.subTest(url=url):
+                errors = ado_bug.lint(prose(f'see <a href="{url}">this</a>')).errors
+                self.assertEqual(len(errors), 1, errors)
+
         for url in ("https://x.example/f?api-version=7.1&amp;keyword=retry",
-                    f"{PERMALINK}?token=abc"):
+                    PERMALINK,
+                    PERMALINK.split("#")[0] + "#L10-L20"):
             with self.subTest(url=url):
                 self.assertEqual(ado_bug.lint(prose(f'see <a href="{url}">this</a>')).errors, [])
+
+    def test_every_srcset_candidate_is_checked(self):
+        leaky = 'see <img srcset="https://x.example/a 1x, https://x.example/b?sig=secret 2x"> this'
+        errors = ado_bug.lint(prose(leaky)).errors
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("https://x.example/b?sig=secret", errors[0])
+
+        clean = 'see <img srcset="https://x.example/a 1x, https://x.example/b 2x"> this'
+        self.assertEqual(ado_bug.lint(prose(clean)).errors, [])
 
     def test_credential_in_url_fragment_is_error(self):
         errors = ado_bug.lint(prose('see <a href="https://x.example/cb#access_token=abc">this</a>')).errors
@@ -1221,10 +1236,10 @@ class StatusTests(AdoTestCase):
         self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
         self.fake.on("GET", r"/wit/workitems\?", {"value": [item(501), None]})
         self.fake.on("GET", r"/comments\?", comments())
-        code, out, _ = self.run_main("status")
-        self.assertEqual(code, 0)
+        code, out, err = self.run_main("status")
+        self.assertEqual(code, 5)
         self.assertIn("#501 no change", out)
-        self.assertIn("#502 not found", out)
+        self.assertIn("#502 not found", err)
 
     def test_two_projects_use_their_own_client(self):
         ado_bug.upsert_entry(self.home, entry(501))
@@ -1258,6 +1273,17 @@ class StatusRobustnessTests(AdoTestCase):
         self.assertEqual(code, 0)
         row = ado_bug.read_ledger(self.home)[0]
         self.assertEqual((row["kind"], row["note"], row["state"]), ("commented", "added later", "Committed"))
+
+    def test_omitted_bug_fails_the_run_and_the_rest_are_reported(self):
+        ado_bug.upsert_entry(self.home, entry(501, state="New", comments="0"))
+        ado_bug.upsert_entry(self.home, entry(502, state="New", comments="0"))
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(501)]})
+        self.fake.on("GET", r"/comments\?", comments())
+        code, out, err = self.run_main("status")
+        self.assertEqual(code, 5)
+        self.assertIn("#502 not found", err)
+        self.assertIn("#501 no change", out)
 
     def test_unreachable_project_does_not_stop_later_groups(self):
         ado_bug.upsert_entry(self.home, entry(501))

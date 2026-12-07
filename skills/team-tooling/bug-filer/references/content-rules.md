@@ -71,10 +71,10 @@ Errors (block the gate until fixed):
 - `github.com` `blob/` or `tree/` links whose ref is not a 40-character SHA;
 - a required section (Summary, Steps to reproduce, Actual, Expected, Impact)
   missing, empty, or out of order;
-- in any URL other than a `github.com` permalink at a SHA, user info, or a
-  query parameter whose name or value reads as a credential (token, key,
-  secret, sig, code, password, bearer). An Azure Repos link with
-  `version=GC<40-character SHA>` is a permalink and passes;
+- in any URL, including a `github.com` permalink, user info, or a query
+  parameter or fragment parameter whose name or value reads as a credential
+  (token, key, secret, sig, code, password, bearer). An Azure Repos link with
+  `version=GC<40-character SHA>` passes;
 - a URL that does not parse.
 
 Flags (shown at the gate for the user to judge): GUID-shaped and long

@@ -301,8 +301,8 @@ Content rules:
   `github.com` `blob/` or `tree/` links whose ref is not a 40-character SHA
   (other hosts are not checked for this); a required section (Summary,
   Steps to reproduce, Actual, Expected, Impact) missing, empty, or out of
-  order; in any URL other than a `github.com` permalink at a SHA, a
-  query-string or userinfo value whose name or shape reads as a credential
+  order; in any URL, including a `github.com` permalink at a SHA, a
+  query-string, fragment or userinfo value whose name or shape reads as a credential
   (token, key, secret, sig, password, bearer).
 - Flags (shown at the gate for praty to judge): GUID-shaped and long
   token-shaped strings in prose. Correlation and trace ids can be legitimate

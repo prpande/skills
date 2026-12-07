@@ -65,9 +65,10 @@ class _Collector(HTMLParser):
         for attribute in URL_ATTRIBUTES:
             value = (values.get(attribute) or "").strip()
             if attribute == "srcset":
-                value = value.split(",")[0].split()[0] if value else ""
-            if value:
-                self.parsed.links.append(value)
+                candidates = [c.split()[0] for c in value.split(",") if c.strip()]
+            else:
+                candidates = [value] if value else []
+            self.parsed.links.extend(candidates)
         if tag == "hr":
             self._close_section()
         if tag == "h3":
@@ -180,10 +181,9 @@ def lint(html: str, *, sections: bool = True) -> LintResult:
         permalink = bool(ref and SHA40.match(ref.group(1)))
         if ref and not permalink:
             result.errors.append(f"github link not at a 40-character SHA: {url}")
-        if not permalink:
-            problem = _credential_problem(url)
-            if problem:
-                result.errors.append(f"{problem}: {url}")
+        problem = _credential_problem(url)
+        if problem:
+            result.errors.append(f"{problem}: {url}")
 
     if sections:
         result.errors.extend(_section_errors(parsed.sections))
@@ -1064,7 +1064,8 @@ def _status_group(home: pathlib.Path, org: str, project: str, group: list[dict],
         return False
     for e in tracked:
         if e["id"] not in items:
-            print(f"#{e['id']} not found in {org}/{project}")
+            print(f"#{e['id']} not found in {org}/{project}", file=sys.stderr)
+            ok = False
             continue
         try:
             print("\n".join(_status_entry(home, client, e, items[e["id"]])))
