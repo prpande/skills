@@ -654,9 +654,9 @@ def _current_relations(item: dict) -> set[tuple[str, int | None]]:
 
 
 def _stale_parent_removals(draft: dict, item: dict) -> list[dict]:
-    if not draft.get("parent"):
+    if "parent" not in draft:
         return []
-    wanted = int(draft["parent"])
+    wanted = int(draft["parent"]) if draft["parent"] else None
     stale = [index for index, r in enumerate(item.get("relations") or [])
              if r.get("rel") == PARENT and _relation_id(r) != wanted]
     return [{"op": "remove", "path": f"/relations/{index}"} for index in sorted(stale, reverse=True)]
@@ -664,7 +664,9 @@ def _stale_parent_removals(draft: dict, item: dict) -> list[dict]:
 
 def build_update_patch(draft: dict, item: dict) -> list[dict]:
     have = _current_relations(item)
-    return (_field_ops(draft, "replace") + _stale_parent_removals(draft, item)
+    removals = _stale_parent_removals(draft, item)
+    guard = [{"op": "test", "path": "/rev", "value": item["rev"]}] if removals and "rev" in item else []
+    return (guard + _field_ops(draft, "replace") + removals
             + [_relation_op(draft["org"], rel, i) for rel, i in _wanted_relations(draft) if (rel, i) not in have])
 
 
@@ -879,6 +881,8 @@ def _refuse_on_errors(refused: str, errors: list[str]) -> None:
 
 
 def _check_draft(args, draft: dict, refused: str) -> None:
+    if not all(isinstance(draft.get(key), str) for key in ("org", "project")):
+        _refuse_on_errors(refused, validate_draft(draft))
     if (draft.get("org", "").lower(), draft.get("project", "").lower()) != (args.org.lower(), args.project.lower()):
         raise CliExit(1, f"draft targets {draft.get('org')}/{draft.get('project')}, "
                          f"not {args.org}/{args.project}")
@@ -970,7 +974,7 @@ def cmd_comment(args) -> int:
     client = make_client(args.org, args.project)
     target = _readback(client, args.id)
     posted = client.request("POST", f"wit/workItems/{args.id}/comments", api_version=API_VERSIONS["comments"],
-                            body={"text": text})
+                            params={"format": "html"}, body={"text": text})
     print(f"comment {posted['id']} on {_edit_url(args.org, args.project, args.id)}", flush=True)
     fields = target.get("fields", {})
     failures: list[str] = []

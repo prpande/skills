@@ -361,6 +361,24 @@ class DraftTests(unittest.TestCase):
         same = ado_bug.build_update_patch(draft(related=[], parent=77), current)
         self.assertEqual([op for op in same if op["path"].startswith("/relations")], [])
 
+    def test_update_patch_null_parent_removes_existing_parent_but_absent_key_keeps_it(self):
+        current = readback(draft(related=[], parent=77))
+        ops = ado_bug.build_update_patch(draft(related=[], parent=None), current)
+        self.assertEqual([(op["op"], op["path"]) for op in ops if op["path"].startswith("/relations")],
+                         [("remove", "/relations/0")])
+        absent = draft(related=[])
+        del absent["parent"]
+        kept = ado_bug.build_update_patch(absent, current)
+        self.assertEqual([op for op in kept if op["path"].startswith("/relations")], [])
+
+    def test_update_patch_with_removal_starts_with_rev_test(self):
+        current = readback(draft(related=[], parent=77))
+        current["rev"] = 7
+        ops = ado_bug.build_update_patch(draft(related=[], parent=88), current)
+        self.assertEqual(ops[0], {"op": "test", "path": "/rev", "value": 7})
+        plain = ado_bug.build_update_patch(draft(related=[], parent=77), current)
+        self.assertNotIn("test", [op["op"] for op in plain])
+
     def test_readback_equal_after_ado_rewrites(self):
         d = draft(repro_steps_html=GOOD + '<p><a href="https://x.example/a?b=1&amp;c=2">log</a></p>')
         stored = "<div>" + d["repro_steps_html"].replace("<p>", '<p style="margin:0">') + "</div>"
@@ -942,6 +960,18 @@ class WriteCommandTests(AdoTestCase):
         self.assertEqual([r for r in self.fake.requests if r["method"] == "PATCH"], [])
         self.assertEqual(ado_bug.read_ledger(self.home), [])
 
+    def test_malformed_org_or_project_is_refused_cleanly(self):
+        self.route_create()
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [readback(draft())]})
+        for key, value in (("org", None), ("project", 5)):
+            for command in (("create",), ("update", "--id", "501")):
+                with self.subTest(key=key, command=command[0]):
+                    path = self.write_draft(draft(created_id=501, **{key: value}))
+                    code, _, err = self.run_main(*command, *ORG, "--draft", str(path))
+                    self.assertEqual(code, 1)
+                    self.assertIn(key, err)
+        self.assertEqual(self.fake.requests, [])
+
     def test_comment_with_credential_url_is_refused(self):
         html_file = self.home / "comment.html"
         html_file.write_text('<p>See <a href="https://fn.example/api/x?code=abc">this</a></p>', encoding="utf-8")
@@ -990,6 +1020,7 @@ class WriteCommandTests(AdoTestCase):
         code, _, _ = self.run_main("comment", *ORG, "--id", "900", "--file", str(html_file), "--related", "101")
         self.assertEqual(code, 0)
         self.assertIn("api-version=7.1-preview.4", [r["url"] for r in self.posts()][0])
+        self.assertIn("format=html", [r["url"] for r in self.posts()][0])
         patches = [r for r in self.fake.requests if r["method"] == "PATCH"]
         self.assertEqual(len(patches), 1)
         self.assertEqual(patches[0]["body"][0]["value"]["rel"], "System.LinkTypes.Related")
