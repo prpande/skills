@@ -497,7 +497,7 @@ The current step is `steps[-1]["to"]`, and the flip time is `steps[-1]["at"]`.
   - Add the `ln -s` and `cp -r` install lines.
   - Add the spec and plan links under Design docs.
 - [ ] **Step 6: Run** `python scripts/validate.py`. Expected: `OK`.
-- [ ] **Step 7: Public-repo scan:** `git grep -nE "business-app|mindbody|[0-9]{6,}" -- skills/release-tooling skill-tests/rollout-manager`. Expected: no account ids, org names or site ids. Example epoch numbers in tests are fine; review each hit.
+- [ ] **Step 7: Public-repo scan:** `git grep -nE "<your org and app names>|[0-9]{6,}" -- skills/release-tooling skill-tests/rollout-manager`. Expected: no account ids, org names or site ids. Example epoch numbers in tests are fine; review each hit.
 - [ ] **Step 8: Commit** with the message `rollout-manager: skill, modes, references, README`.
 
 ### Task 10: Full verification
