@@ -64,6 +64,9 @@ write path with too little volume for rates gets the write-path gate in
   a 500. Say why each extra exists.
 - **Contexts:** the internal and excluded contexts, plus a sample source
   that yields real bucket keys and the attributes the flag's rules test.
+- **Test environment:** ask which environment step 0 is rehearsed on, and
+  put its key in `flag.test_environments`. `ld_step.py` refuses any
+  `--environment` not listed there.
 - **Run every gate query once now,** over yesterday, to check that it parses
   and returns the shape its source kind expects. A gate that has never run
   is not a gate.
@@ -71,7 +74,7 @@ write path with too little volume for rates gets the write-path gate in
 ## 6. Write `plan.md`
 
 `plan.md` covers, in this order:
-1. The change and the flag.
+1. The change and the flag, with the test environment key.
 2. The ladder table.
 3. The gates, with thresholds and minimum samples.
 4. The control.
@@ -97,14 +100,17 @@ If the user strikes the grant, set `"flag_off_grant": false` before running
 ## 7. Step 0 and 1%
 
 0. **Lease first:** `step.md` refreshes the lease and `ld_step.py` refuses
-   a session that does not hold it, so claim it now with a fresh random
-   `<owner-id>` (section 8 reuses it):
+   a session that does not hold it, so claim it now. Use one `<owner-id>`
+   for every rollout this session claims: the id in the `--owner` argument
+   of the existing `/rollout-manager tick` job in `CronList`, or a fresh
+   random one when there is no such job (section 8 reuses it):
    ```
    rollout_state.py lease claim --folder <folder> --owner-name "<session name>" --owner-id <owner-id> --now <ms>
    ```
 1. **Test environment first:**
-   `ld_step.py init --folder <folder> --quote "<approval quote>" --environment test`.
-   Exit 0 is required.
+   `ld_step.py init --folder <folder> --quote "<approval quote>" --environment <test-env>`,
+   where `<test-env>` is the key listed in `flag.test_environments` and
+   shown in the approved plan. Exit 0 is required.
 2. **Production:** `ld_step.py init --folder <folder> --quote "<approval quote>"`.
    If someone has ramped the flag since section 1, `init` refuses: the flag
    is on and already serves the new path. Switch to `modes/adopt.md`.
@@ -115,10 +121,13 @@ If the user strikes the grant, set `"flag_off_grant": false` before running
 ## 8. Arm the schedule and the watchdog
 
 **Schedule (`CronCreate`).**
-- If no `/rollout-manager tick` job exists in `CronList`, create one:
+- Work out the shortest cadence among this session's active rollouts,
+  counting the one just claimed.
+- If no `/rollout-manager tick` job exists in `CronList`, create one. If one
+  exists with a longer interval than that cadence, delete it and create a
+  replacement. Otherwise leave it:
   - `recurring: true`;
-  - a cron at the shortest cadence among this session's active rollouts,
-    on an off-minute;
+  - a cron at the shortest cadence, on an off-minute;
   - prompt `/rollout-manager tick --owner <owner-id>`, where `<owner-id>`
     is the id used to claim the lease in section 7.
 - How the cron behaves:

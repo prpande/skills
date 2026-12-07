@@ -169,6 +169,13 @@ def _other_side(gate, flag, since, until, query_fn):
     return run_source(gate["control"], since, until, query_fn=query_fn)
 
 
+def _errors_source(gate, src, since, until, query_fn, exclusions):
+    result = run_source(src, since, until, query_fn=query_fn, exclusions=exclusions)
+    if src.get("kind") != "raw" and any("value" not in r for r in result["rows"]):
+        raise rm_common.UsageError(f"gate {gate['name']}: errors source rows need value (AS value)")
+    return result
+
+
 def errors_check(gate, since, until, *, config, query_fn):
     hard_cfg = config["hard"]
     exclusions = config.get("exclusions", [])
@@ -177,16 +184,22 @@ def errors_check(gate, since, until, *, config, query_fn):
     if exclusions and "{exclusions}" not in src["query"]:
         raise rm_common.UsageError(f"gate {gate['name']}: exclusions are configured but the errors source query "
                                    "has no {exclusions} placeholder")
-    counted = run_source(src, since, until, query_fn=query_fn, exclusions=clause)
+    counted = _errors_source(gate, src, since, until, query_fn, clause)
     total = run_source(gate["n_source"], since, until, query_fn=query_fn)["value"] or 0
     count = counted["value"] or 0
     sites = sorted(str(r.get("facet")) for r in counted["rows"] if (r.get("value") or 0) > 0)
     rate_pct = count / total * 100 if total else 0.0
     hard = len(sites) >= hard_cfg["min_sites"] or rate_pct > hard_cfg["max_rate_pct"]
-    excluded = [{"reason": e["reason"],
-                 "count": run_source(src, since, until, query_fn=query_fn,
-                                     exclusions=f" AND ({e['where']})")["value"] or 0}
-                for e in exclusions]
+    excluded = []
+    for e in exclusions:
+        try:
+            excluded_count = _errors_source(gate, src, since, until, query_fn, f" AND ({e['where']})")["value"] or 0
+        except rm_common.Unavailable as error:
+            if not hard:
+                raise
+            excluded.append({"reason": e["reason"], "count": None, "error": f"newrelic unavailable: {error}"})
+        else:
+            excluded.append({"reason": e["reason"], "count": excluded_count})
     threshold = gate.get("threshold", 0)
     if hard:
         outcome = "fail"

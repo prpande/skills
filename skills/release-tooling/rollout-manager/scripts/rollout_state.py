@@ -19,6 +19,7 @@ import rm_common
 
 VERDICTS = ("clean", "trip", "hard", "thin")
 SETTLE_MS = 5 * 60_000
+LATE_FIRE_MS = 30 * 60_000
 
 
 class Refused(Exception):
@@ -49,6 +50,13 @@ def baseline_reach_ms(config):
     offsets = [int(g.get("baseline", {}).get("offset_hours", 168) * rm_common.HOUR)
                for g in config.get("gates", []) if g.get("rule") == "max_ratio_vs_baseline"]
     return max(offsets, default=0)
+
+
+def retention_shortfall_ms(config):
+    """How far the slowest check's baseline reach, settle time and late-fire margin overrun retention; 0 when it fits."""
+    slowest = max((rm_common.cadence_ms(config, band["max_pct"]) for band in config["cadence"]), default=0)
+    need = baseline_reach_ms(config) + slowest + SETTLE_MS + LATE_FIRE_MS
+    return max(0, need - config["newrelic"].get("retention_days", 8) * rm_common.DAY)
 
 
 def due_windows(state, config, now_ms):
@@ -159,7 +167,12 @@ def _shas(paths):
 
 def cmd_approve(paths, state, args, now, env):
     _need(args.quote, "--quote")
-    rm_common.load_doc(paths["config"], "config")["flag"]["key"]
+    config = rm_common.load_doc(paths["config"], "config")
+    config["flag"]["key"]
+    shortfall = retention_shortfall_ms(config)
+    if shortfall:
+        raise Refused(f"newrelic.retention_days is {-(-shortfall // rm_common.HOUR)} h short of the slowest cadence "
+                      "plus the baseline offset, settle time and a late cron fire; every check at that cadence would expire")
     state["plan"] = {"approved_at": now, "quote": args.quote, **_shas(paths)}
     return state["plan"]
 
@@ -204,11 +217,12 @@ def cmd_record_check(paths, state, args, now, env):
              "session_verdict": args.session_verdict, "reason": args.reason, "report": args.report}
     state["checks"].append(check)
     state["last_end"] = max(state.get("last_end") or 0, args.end)
-    if args.verdict in ("trip", "hard"):
+    kind = next((v for v in (args.verdict, args.session_verdict) if v in ("trip", "hard")), None)
+    if kind:
         summary = f"check {rm_common.iso_z(args.start)} to {rm_common.iso_z(args.end)}: {args.verdict}"
         if args.session_verdict:
             summary += f" (session verdict {args.session_verdict}: {args.reason})"
-        _open_trip(state, now, args.verdict, summary)
+        _open_trip(state, now, kind, summary)
     return {"recorded": check, "open_trips": open_trips(state)}
 
 
@@ -224,6 +238,7 @@ def cmd_record_uncovered(paths, state, args, now, env):
 def cmd_adopt_baseline(paths, state, args, now, env):
     if not 0 <= args.new <= rm_common.FULL:
         raise rm_common.UsageError("--new is in thousandths, 0 to 100000")
+    state["calibrated"] = None
     state["flag_version"] = args.version
     state["flag_weights"] = {"new": args.new, "old": rm_common.FULL - args.new}
     state["steps"].append({"from": None, "to": args.new / 1000, "version": args.version,

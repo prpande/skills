@@ -29,6 +29,7 @@ value. Times are epoch milliseconds, UTC. Weights are thousandths, so 1% =
 | `flag.new_path_variation` | the variation value that means "new path", usually `true` |
 | `flag.moving_part` | `"fallthrough"` or `{"rule_id": "<rule _id>"}`: the only part a step changes. One rule id serves every environment: LaunchDarkly may generate rule ids per environment, so a rule-moving flag whose test environment uses another id cannot run `ld_step.py` there (`--environment`), and step 0 on that environment applies only to a fallthrough moving part |
 | `flag.rule_label` | optional, e.g. `"iOS {pct}%"`: a rule step also renames the rule |
+| `flag.test_environments` | environment keys `ld_step.py --environment` may target, e.g. `["test"]`; empty or missing means none |
 | `flag.context_kind`, `flag.bucket_by` | the rollout's context kind and bucket attribute (`null` = key) |
 | `flag.version_ceiling` | share of traffic that can read the flag at all: 1.0 for backend, the wired-build share for app flags |
 | `ladder.steps` | ordered percentages, e.g. `[1, 10, 25, 50, 75, 100]` |
@@ -43,7 +44,7 @@ value. Times are epoch milliseconds, UTC. Weights are thousandths, so 1% =
 | `contexts.sample` | `{"fixed": [contexts]}` or `{"nrql": "<query>", "account", "key_field", "attribute_fields": {"<ld attr>": "<nr field>"}}` |
 | `contexts.sample_size` | how many ordinary contexts `ld_served.py` evaluates (default 200) |
 | `newrelic.accounts` | `{"<name>": "<account id>"}`; gates name an account |
-| `newrelic.retention_days` | windows older than this cannot be checked (default 8) |
+| `newrelic.retention_days` | windows older than this cannot be checked (default 8); `approve` refuses unless it covers the slowest cadence plus the largest baseline `offset_hours`, 5 minutes of settle time and 30 minutes of late cron fire |
 | `gates` | the core gate and extras (see `gates.md`) |
 | `hard` | `{"min_sites": 2, "max_rate_pct": 0.1, "wrong_host_share": 0.5}` |
 | `exclusions` | `[{"where": "<NRQL condition>", "reason", "evidence"}]`: 500s that don't count |

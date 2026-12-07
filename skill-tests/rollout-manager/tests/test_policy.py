@@ -67,6 +67,11 @@ class PolicyTests(unittest.TestCase):
             state["checks"].pop()
             state["last_end"] = state["checks"][-1]["end"]
 
+        def checked_through_now_plus_2h(state):
+            state["checks"].append({"start": state["last_end"], "end": NOW + 2 * H, "verdict": "clean",
+                                    "session_verdict": None, "reason": None, "report": "late.md"})
+            state["last_end"] = NOW + 2 * H
+
         cases = {
             "approved_and_unchanged": (lambda: edit_plan(self.make()), NOW, 7),
             "calibrated": (lambda: self.make(state_change=lambda s: s.update(calibrated=None)), NOW, 7),
@@ -84,14 +89,23 @@ class PolicyTests(unittest.TestCase):
             "last_check_clean": (lambda: self.make(state_change=lambda s: s["checks"][-1].update(verdict="trip")),
                                  NOW, 7),
             "last_check_fresh": (lambda: self.make(state_change=stale), NOW, 7),
-            "in_step_window": (lambda: self.make(), NOW + 2 * H, 7),
+            "in_step_window": (lambda: self.make(state_change=checked_through_now_plus_2h), NOW + 2 * H, 7),
         }
         self.assertEqual(sorted(cases), sorted(policy.CONDITIONS))
         for name, (build, now, version) in cases.items():
             with self.subTest(condition=name):
                 decision = policy.decide(build(), now_ms=now, live_version=version)
                 self.assertFalse(decision["allowed"])
-                self.assertEqual(self.failing(decision), [name])
+                expected = ["coverage_complete", name] if name == "last_check_fresh" else [name]
+                self.assertEqual(self.failing(decision), expected)
+
+    def test_unchecked_settled_window_after_last_check_breaks_coverage(self):
+        def last_window_unchecked(state):
+            state["checks"].pop()
+            state["last_end"] = state["checks"][-1]["end"]
+
+        decision = policy.decide(self.make(state_change=last_window_unchecked), now_ms=NOW, live_version=7)
+        self.assertIn("coverage_complete", self.failing(decision))
 
     def test_details_read_as_sentences_before_any_check(self):
         def fresh(state):

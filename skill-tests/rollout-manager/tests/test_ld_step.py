@@ -479,6 +479,17 @@ class WriteFailureTests(StepBase):
                 self.assertEqual(len(ld.updates), 1)
                 self.assertEqual(self.read_state(folder)["flag_version"], 5)
 
+    def test_moving_rule_gone_after_the_write_exits_2(self):
+        config = fakes.example_config()
+        config["flag"]["moving_part"] = {"rule_id": "r-ios"}
+        folder = self.folder(config=config, state=self.state_at(10))
+        ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=0, rules=[fakes.rule("r-ios", pct=10)]))
+        ld.mutate_other = lambda env: env["rules"].clear()
+        code, result = self.step(folder, ld, 25)
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["result"], "unknown")
+        self.assertEqual(self.read_state(folder)["flag_version"], 5)
+
     def test_off_at_zero_skips_the_write(self):
         folder = self.folder(state=self.state_at(0))
         ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=0))
@@ -576,6 +587,31 @@ class InitTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("fallthrough", result["reason"])
         self.assertEqual(ld.updates, [])
+
+    def test_init_refuses_an_individual_target_on_the_new_path(self):
+        target = {"variation": 0, "values": ["i-1", "c-9"], "contextKind": "user"}
+        ld = fakes.FakeLd(fakes.flag_json(on=False, fixed=0, targets=[target]))
+        code, result = ld_step.init(self.folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
+        self.assertEqual(code, 1, result)
+        self.assertIn("c-9", result["reason"])
+        self.assertEqual(ld.updates, [])
+
+    def test_init_accepts_internal_targets_already_on_the_new_path(self):
+        target = {"variation": 0, "values": ["i-1"], "contextKind": "user"}
+        ld = fakes.FakeLd(fakes.flag_json(on=False, fallthrough_pct=0, targets=[target]))
+        code, result = ld_step.init(self.folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
+        self.assertEqual(code, 0, result)
+        self.assertEqual([u["instructions"][0]["kind"] for u in ld.updates], ["turnFlagOn"])
+
+    def test_init_moving_rule_gone_after_a_write_exits_2(self):
+        config = fakes.example_config()
+        config["flag"]["moving_part"] = {"rule_id": "r-ios"}
+        folder = fakes.make_folder(pathlib.Path(self.tmp.name) / "gone", config=config)
+        ld = fakes.FakeLd(fakes.flag_json(on=False, fallthrough_pct=0, rules=[fakes.rule("r-ios", pct=10)]))
+        ld.mutate_other = lambda env: env["rules"].clear()
+        code, result = ld_step.init(folder, quote="go", run=ld, ldcli="ldcli", clock=clock)
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result["result"], "unknown")
 
     def test_init_refusal_after_a_write_exits_2(self):
         ld = fakes.FakeLd(fakes.flag_json(on=False, fixed=0))

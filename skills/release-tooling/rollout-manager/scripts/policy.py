@@ -48,8 +48,11 @@ def decide(folder, *, now_ms, live_version):
     if flip is not None and state["steps"][-1]["how"] == "adopted" and plan.get("approved_at"):
         watched_from = max(flip, plan["approved_at"])
     measured = {"checks": [c for c in state["checks"] if rm_common.effective_verdict(c) != "thin"]}
-    gaps = (rollout_state.gaps(measured, watched_from, state["last_end"])
-            if watched_from is not None and state.get("last_end") else None)
+    pending = rollout_state.due_windows(state, config, now_ms)
+    pending = pending["expired"] + pending["due"]
+    covered_until = max(state["last_end"], pending[-1][1]) if state.get("last_end") and pending else state.get("last_end")
+    gaps = (rollout_state.gaps(measured, watched_from, covered_until)
+            if watched_from is not None and covered_until else None)
     dwell_since = watched_from
 
     checks = {

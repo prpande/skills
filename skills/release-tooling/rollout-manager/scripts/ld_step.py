@@ -90,8 +90,10 @@ class _Session:
 
     def reread(self, what):
         try:
-            return self.read()
-        except (rm_common.CliError, rm_common.Unavailable) as error:
+            flag, norm = self.read()
+            self.weights(norm)
+            return flag, norm
+        except (rm_common.CliError, rm_common.Unavailable, rm_common.UsageError) as error:
             raise Uncertain(f"{what} and the re-read failed ({error})") from None
 
     def write(self, before_flag, before, instructions, comment):
@@ -226,6 +228,15 @@ def _exposed_serves(s, norm):
                 else serve["rollout"].get(new_key, 0) > 0)]
 
 
+def _unexpected_targets(s, norm):
+    """Individual targets on the new variation that are not the configured internal contexts."""
+    internal = set(s.config["contexts"].get("internal_targets", []))
+    return sorted(f"{t['context_kind']}:{v}" for t in norm["targets"]
+                  if t["value"] == s.flag_cfg["new_path_variation"]
+                  for v in t["values"]
+                  if v not in internal or t["context_kind"] != s.flag_cfg["context_kind"])
+
+
 def _next_init_op(s, norm):
     """The next step-0 write as (label, instructions, keys it may change, effect check), or None."""
     cfg = s.flag_cfg
@@ -263,6 +274,11 @@ def init(folder, *, quote, env_override=None, run=subprocess.run, ldcli="ldcli",
             return 1, {"result": "refused", "done": done,
                        "reason": f"{', '.join(exposed)} serve the new path outside the moving part; "
                                  "set them to the old path first, or adopt the rollout if it is in flight"}
+        unexpected = _unexpected_targets(s, norm)
+        if unexpected:
+            return 1, {"result": "refused", "done": done,
+                       "reason": f"individual targets {unexpected} get the new path and are not internal "
+                                 "contexts; remove them first, or adopt the rollout if it is in flight"}
         if norm["on"] and s.weights(norm)["new"] > 0:
             return 1, {"result": "refused", "done": done,
                        "reason": f"the flag is on and serves the new path to {ld_state.pct_of(s.weights(norm)):g}%; "

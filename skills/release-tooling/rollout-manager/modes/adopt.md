@@ -24,6 +24,10 @@ description tracks the percentage.
 
 ## 3. Check what is served
 
+`ld_served.py` reads `contexts`, which a first adoption has not built yet.
+Write `contexts` and `flag.test_environments` into `config.json` now, as
+`modes/plan.md` section 5 describes (internal, excluded, a sample source).
+
 Run `ld_served.py` on the internal, excluded and sampled contexts. Where
 traffic allows, run the cohort gate once over the last day, to confirm the
 observed split matches the configured percentage.

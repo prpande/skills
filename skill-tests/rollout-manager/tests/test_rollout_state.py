@@ -66,6 +66,23 @@ class InitApproveCalibrateTests(Base):
         self.assertEqual(len(self.registry()["rollouts"]), 1)
         self.assertEqual(self.run_cmd("approve", "--quote", " ")[0], 1)
 
+    def test_approve_refuses_retention_shorter_than_cadence_plus_baseline_reach(self):
+        config = rm_common.read_json(self.folder / "config.json")
+        config["gates"] = [{"name": "g", "rule": "max_ratio_vs_baseline",
+                            "baseline": {"offset_hours": 168, "query": "q"}}]
+        for days, expected in ((8, 1), (9, 0)):
+            config["newrelic"]["retention_days"] = days
+            rm_common.write_json_atomic(self.folder / "config.json", config)
+            if not (self.folder / "state.json").exists():
+                self.run_cmd("init")
+            self.assertEqual(self.run_cmd("approve", "--quote", "go")[0], expected, days)
+
+    def test_example_config_passes_the_retention_check(self):
+        example = pathlib.Path(__file__).resolve().parents[3] / (
+            "skills/release-tooling/rollout-manager/references/config.example.json")
+        config = rm_common.read_json(example)
+        self.assertEqual(rollout_state.retention_shortfall_ms(config), 0)
+
     def test_calibrate_requires_post_approval_check_and_rebinds(self):
         self.run_cmd("init")
         self.assertEqual(self.run_cmd("calibrate", "--quote", "ok", "--check-end", str(T + H))[0], 1)
@@ -233,6 +250,15 @@ class RecordCheckTests(Base):
         self.assertEqual([t["kind"] for t in trips], ["trip"])
         self.assertIn("session verdict clean", trips[0]["summary"])
 
+    def test_session_only_trip_or_hard_opens_a_trip(self):
+        for i, verdict in enumerate(("trip", "hard")):
+            start = T + i * H
+            code, _ = self.run_cmd("record-check", "--start", str(start), "--end", str(start + H),
+                                   "--report", "r.md", "--verdict", "clean", "--session-verdict", verdict,
+                                   "--reason", "saw it", now=T + 2 * H)
+            self.assertEqual(code, 0)
+        self.assertEqual([t["kind"] for t in rollout_state.open_trips(self.state())], ["trip", "hard"])
+
     def test_trip_lifecycle(self):
         self.run_cmd("open-trip", "--kind", "outside-change", "--summary", "v9 written by someone else")
         trip = rollout_state.open_trips(self.state())[0]
@@ -247,6 +273,11 @@ class RecordCheckTests(Base):
         state = self.state()
         self.assertEqual(state["uncovered"], [{"start": T, "end": T + H, "why": "newrelic unavailable"}])
         self.assertEqual(state["last_end"], T + H)
+
+    def test_adopt_baseline_clears_calibration(self):
+        self.put_state(calibrated={"at": T, "quote": "ok", "check_end": T})
+        self.run_cmd("adopt-baseline", "--version", "12", "--new", "37000", "--at", str(T - DAY))
+        self.assertIsNone(self.state()["calibrated"])
 
     def test_adopt_baseline(self):
         code, _ = self.run_cmd("adopt-baseline", "--version", "12", "--new", "37000", "--at", str(T - DAY),

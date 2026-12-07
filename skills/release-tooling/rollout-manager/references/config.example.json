@@ -6,6 +6,7 @@
     "key": "enable-new-orders-path",
     "kind": "backend",
     "new_path_variation": true,
+    "test_environments": ["test"],
     "moving_part": "fallthrough",
     "rule_label": null,
     "context_kind": "user",
@@ -37,7 +38,7 @@
     },
     "sample_size": 200
   },
-  "newrelic": {"accounts": {"main": "0000000"}, "retention_days": 8},
+  "newrelic": {"accounts": {"main": "0000000"}, "retention_days": 9},
   "gates": [
     {
       "name": "countable-500s",

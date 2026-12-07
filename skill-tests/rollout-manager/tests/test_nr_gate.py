@@ -221,6 +221,32 @@ class HardTests(unittest.TestCase):
         with self.assertRaises(rm_common.UsageError):
             evaluate(gate, self.rows({"s1": 1}), cfg=cfg)
 
+    def test_errors_rows_missing_value_alias_is_usage_error(self):
+        def rows(q, s, u):
+            return [{"facet": "s1", "count": 3}] if "status = 500" in q else [{"value": 100000}]
+        with self.assertRaises(rm_common.UsageError):
+            evaluate(self.gate(), rows)
+
+    def exclusion_cfg(self):
+        return config(exclusions=[{"where": "a = 1", "reason": "r", "evidence": "e"}])
+
+    def test_exclusion_count_unavailable_keeps_hard_verdict(self):
+        nr = fakes.FakeNr(self.rows({"s1": 1, "s2": 1}))
+        nr.fail_on = "AND (a = 1)"
+        result = nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=self.exclusion_cfg(),
+                                  query_fn=query_fn_from(nr))
+        self.assertTrue(result["hard"])
+        self.assertEqual(result["result"], "fail")
+        self.assertIsNone(result["excluded"][0]["count"])
+        self.assertIn("unavailable", result["excluded"][0]["error"])
+
+    def test_exclusion_count_unavailable_without_hard_is_unavailable(self):
+        nr = fakes.FakeNr(self.rows({"s1": 1}))
+        nr.fail_on = "AND (a = 1)"
+        with self.assertRaises(rm_common.Unavailable):
+            nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=self.exclusion_cfg(),
+                             query_fn=query_fn_from(nr))
+
     def test_wrong_host_hard(self):
         gate = {"name": "host", "role": "wrong_host", "min_n": 20, "account": "main",
                 "source": {"kind": "facet",
