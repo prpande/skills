@@ -108,7 +108,10 @@ class LintTests(unittest.TestCase):
     def test_credential_in_url_fragment_is_error(self):
         errors = ado_bug.lint(prose('see <a href="https://x.example/cb#access_token=abc">this</a>')).errors
         self.assertEqual(len(errors), 1, errors)
-        self.assertEqual(ado_bug.lint(prose('see <a href="https://x.example/doc#retry-policy">this</a>')).errors, [])
+        for anchor in ("retry-policy", "token-refresh", "password-reset"):
+            with self.subTest(anchor=anchor):
+                html = prose(f'see <a href="https://x.example/doc#{anchor}">this</a>')
+                self.assertEqual(ado_bug.lint(html).errors, [])
 
     def test_function_key_with_plus_is_error(self):
         key = "aB3+dE5fG7hJ9kL1mN3pQ5rS7tV9wX1yZ3bC5dF7gH9j=="
@@ -1301,19 +1304,16 @@ class StatusRobustnessTests(AdoTestCase):
         self.assertIn("#502", err)
         self.assertIn("#503 no change", out)
 
-    def test_corrupt_ledger_id_does_not_stop_later_groups(self):
+    def test_corrupt_ledger_id_skips_only_that_row(self):
         ado_bug.upsert_entry(self.home, entry(501))
-        ado_bug.upsert_entry(self.home, {**entry(601, org="fabrikam", project="Gadgets"), "id": "abc"})
-        ado_bug.upsert_entry(self.home, entry(701, org="tailspin", project="Gizmos"))
+        ado_bug.upsert_entry(self.home, {**entry(601), "id": "abc"})
         self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
-        self.fake.on("GET", r"/contoso/Widgets/_apis/wit/workitems\?", {"value": [item(501)]})
-        self.fake.on("GET", r"/tailspin/Gizmos/_apis/wit/workitems\?", {"value": [item(701)]})
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(501)]})
         self.fake.on("GET", r"/comments\?", comments())
         code, out, err = self.run_main("status")
         self.assertEqual(code, 5)
-        self.assertIn("fabrikam/Gadgets", err)
+        self.assertIn("#abc", err)
         self.assertIn("#501 no change", out)
-        self.assertIn("#701 no change", out)
 
     def test_comments_past_one_page_are_reported(self):
         ado_bug.upsert_entry(self.home, entry(501, comments="1"))

@@ -134,7 +134,9 @@ def _credential_problem(url: str) -> str | None:
     if "@" in parts.netloc:
         return "user info in URL"
     for pair in re.split(r"[&;]", f"{parts.query}&{parts.fragment}"):
-        name, _, value = pair.partition("=")
+        name, has_value, value = pair.partition("=")
+        if not has_value:
+            continue
         name, value = unquote(name), unquote(value)
         if name.lower() == "version" and AZURE_REPOS_COMMIT.match(value):
             continue
@@ -1046,14 +1048,18 @@ def _status_entry(home: pathlib.Path, client: AdoClient, entry: dict, item: dict
 
 
 def _status_group(home: pathlib.Path, org: str, project: str, group: list[dict], pat: str) -> bool:
-    ok = True
+    bad = [e for e in group if not str(e["id"]).isdigit()]
+    for e in bad:
+        print(f"#{e['id']} in {org}/{project}: ledger id is not a number", file=sys.stderr)
+    group = [e for e in group if e not in bad]
+    ok = not bad
     try:
         client = make_client(org, project, pat)
         categories = state_categories(client)
         tracked = [e for e in group
                    if not e.get("state") or state_category(e["state"], categories) not in CLOSED_CATEGORIES]
         items = {str(i["id"]): i for i in get_items(client, [int(e["id"]) for e in tracked])}
-    except (AdoError, ValueError) as e:
+    except AdoError as e:
         print(f"{org}/{project}: {e}", file=sys.stderr)
         return False
     for e in tracked:
