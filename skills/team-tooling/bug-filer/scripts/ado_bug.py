@@ -722,6 +722,66 @@ def cmd_comment(args) -> int:
     return 0
 
 
+BLOCK_BREAK = re.compile(r"<(?:/?p|/?div|br|/?li)[^>]*>|\n", re.I)
+
+
+def _first_line(html: str) -> str:
+    for piece in BLOCK_BREAK.split(html):
+        text = parse_html(piece).text.strip()
+        if text:
+            return text[:120]
+    return ""
+
+
+def _status_entry(client: AdoClient, entry: dict, item: dict) -> list[str]:
+    fields = item.get("fields", {})
+    id = entry["id"]
+    state = fields.get("System.State", "")
+    assignee = (fields.get("System.AssignedTo") or {}).get("displayName")
+    found = client.request("GET", f"wit/workItems/{id}/comments", api_version=API_VERSIONS["comments"],
+                           params={"$top": 200, "order": "asc"})
+    thread = found.get("comments", [])
+    seen = int(entry.get("comments") or 0)
+    lines = []
+    if entry.get("state") and state != entry["state"]:
+        lines.append(f"  state {entry['state']} -> {state}")
+    if assignee and entry.get("assigned") != "yes":
+        lines.append(f"  assigned to {assignee}")
+    for comment in thread[seen:]:
+        author = (comment.get("createdBy") or {}).get("displayName", "someone")
+        lines.append(f"  {author}: {_first_line(comment.get('text') or '')}")
+    upsert_entry(bug_filer_home(), {**entry, "state": state, "comments": found.get("totalCount", len(thread)),
+                                    "assigned": "yes" if assignee else "no", "checked": _today()})
+    if not lines:
+        return [f"#{id} no change"]
+    title = f"#{id} {fields.get('System.Title', '')}"
+    if lines[0].startswith("  state "):
+        return [f"{title}: {lines[0].strip()}"] + lines[1:]
+    return [f"{title}:"] + lines
+
+
+def cmd_status(args) -> int:
+    entries = read_ledger(bug_filer_home())
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for e in entries:
+        groups.setdefault((e["org"], e["project"]), []).append(e)
+    pat = pat_from_env()
+    for (org, project), group in groups.items():
+        client = AdoClient(org, project, pat, opener=_OPENER)
+        categories = state_categories(client)
+        tracked = [e for e in group
+                   if not e.get("state") or state_category(e["state"], categories) not in CLOSED_CATEGORIES]
+        items = {str(i["id"]): i for i in get_items(client, [int(e["id"]) for e in tracked])}
+        for e in tracked:
+            if e["id"] in items:
+                print("\n".join(_status_entry(client, e, items[e["id"]])))
+            else:
+                print(f"#{e['id']} not found in {org}/{project}")
+    if not entries:
+        print("ledger is empty")
+    return 0
+
+
 def _add_target(p: argparse.ArgumentParser) -> None:
     p.add_argument("--org", required=True)
     p.add_argument("--project", required=True)
@@ -775,6 +835,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file", required=True)
     p.add_argument("--related", type=int)
     p.set_defaults(func=cmd_comment)
+
+    p = sub.add_parser("status", help="movement on every tracked bug in the ledger")
+    p.set_defaults(func=cmd_status)
     return parser
 
 

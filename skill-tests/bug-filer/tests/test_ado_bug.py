@@ -595,6 +595,70 @@ class WriteCommandTests(AdoTestCase):
         self.assertEqual(ado_bug.read_ledger(self.home), [])
 
 
+def comments(*pairs):
+    return {"totalCount": len(pairs), "comments": [
+        {"id": i, "text": f"<p>{text}</p><p>second line</p>", "createdBy": {"displayName": author}}
+        for i, (author, text) in enumerate(pairs, 1)]}
+
+
+class StatusTests(AdoTestCase):
+    def test_reports_state_move_assignment_and_new_comments(self):
+        ado_bug.upsert_entry(self.home, entry(501, state="New", comments="1", assigned="no"))
+        moved = item(501, state="Committed")
+        moved["fields"]["System.AssignedTo"] = {"displayName": "Pat Doe"}
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [moved]})
+        self.fake.on("GET", r"/wit/workItems/501/comments\?",
+                     comments(("Ann Lee", "Thanks, looking"), ("Ann Lee", "Repro confirmed"), ("Bo Kim", "Fix in PR")))
+        code, out, _ = self.run_main("status")
+        self.assertEqual(code, 0)
+        self.assertIn("#501 LedgerClient: retries 409: state New -> Committed", out)
+        self.assertIn("assigned to Pat Doe", out)
+        self.assertIn("Ann Lee: Repro confirmed", out)
+        self.assertIn("Bo Kim: Fix in PR", out)
+        self.assertNotIn("Thanks, looking", out)
+        self.assertNotIn("second line", out)
+        self.assertIn("order=asc", [u for u in self.fake.urls() if "comments" in u][0])
+        e = ado_bug.read_ledger(self.home)[0]
+        self.assertEqual((e["state"], e["comments"], e["assigned"]), ("Committed", "3", "yes"))
+        self.assertNotIn("Pat Doe", (self.home / "filed.md").read_text(encoding="utf-8"))
+
+    def test_no_movement_reports_no_change(self):
+        ado_bug.upsert_entry(self.home, entry(501, state="New", comments="0"))
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(501)]})
+        self.fake.on("GET", r"/comments\?", comments())
+        code, out, _ = self.run_main("status")
+        self.assertEqual((code, out.strip()), (0, "#501 no change"))
+
+    def test_resolved_stays_tracked_done_is_skipped(self):
+        ado_bug.upsert_entry(self.home, entry(501, state="Resolved"))
+        ado_bug.upsert_entry(self.home, entry(502, state="Done"))
+        ado_bug.upsert_entry(self.home, entry(503, state=""))
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [item(501, state="Resolved"), item(503)]})
+        self.fake.on("GET", r"/comments\?", comments())
+        self.run_main("status")
+        item_gets = [u for u in self.fake.urls("GET") if "/wit/workitems?" in u]
+        fetched = ",".join(re.search(r"ids=([^&]+)", u).group(1) for u in item_gets)
+        self.assertIn("501", fetched)
+        self.assertIn("503", fetched)
+        self.assertNotIn("502", fetched)
+
+    def test_two_projects_use_their_own_client(self):
+        ado_bug.upsert_entry(self.home, entry(501))
+        ado_bug.upsert_entry(self.home, entry(601, org="fabrikam", project="Gadgets"))
+        self.fake.on("GET", r"/workitemtypes/Bug/states", STATES)
+        self.fake.on("GET", r"/contoso/Widgets/_apis/wit/workitems\?", {"value": [item(501)]})
+        self.fake.on("GET", r"/fabrikam/Gadgets/_apis/wit/workitems\?", {"value": [item(601)]})
+        self.fake.on("GET", r"/comments\?", comments())
+        code, _, _ = self.run_main("status")
+        self.assertEqual(code, 0)
+        urls = self.fake.urls()
+        self.assertTrue(any("/contoso/Widgets/" in u for u in urls))
+        self.assertTrue(any("/fabrikam/Gadgets/" in u for u in urls))
+
+
 class ReadCommandTests(AdoTestCase):
     def test_recent_query_and_exclusions(self):
         self.write_config()
