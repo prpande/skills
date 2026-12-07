@@ -401,6 +401,22 @@ class VerdictAndMainTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(json.loads(out)["verdict"], "hard")
 
+    def test_hard_gate_wins_over_later_gate_missing_source(self):
+        later = {k: v for k, v in self.two_gates()["gates"][0].items() if k != "source"}
+        nr = fakes.FakeNr(self.hard_errors_gate_rows())
+        code, out = self.run_main(config(gates=[HardTests().gate(), dict(later, name="late")]), nr)
+        self.assertEqual(code, 2)
+        payload = json.loads(out)
+        self.assertEqual(payload["verdict"], "hard")
+        self.assertEqual(len(payload["config_errors"]), 1)
+        self.assertIn("source", payload["config_errors"][0])
+
+    def test_gate_missing_source_without_hard_exits_64(self):
+        bad = {k: v for k, v in self.two_gates()["gates"][0].items() if k != "source"}
+        code, out = self.run_main(config(gates=[bad]), fakes.FakeNr(lambda q, s, u: []))
+        self.assertEqual(code, 64)
+        self.assertEqual(out, "")
+
     def test_rejected_query_without_hard_still_exits_64(self):
         bad = dict(self.two_gates()["gates"][0], source={"kind": "aggregate", "query": "SELECT count(*) AS value FROM T"})
         nr = fakes.FakeNr(lambda q, s, u: [{"value": 1, "n": 10}])

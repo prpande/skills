@@ -149,7 +149,7 @@ def run_source(src, since, until, *, query_fn, sites=None, exclusions=""):
 
 
 def _result(gate, result, value=None, threshold=None, n=None, detail="", **extra):
-    return {"name": gate["name"], "role": gate.get("role"), "rule": gate.get("rule"), "value": value,
+    return {"name": gate.get("name"), "role": gate.get("role"), "rule": gate.get("rule"), "value": value,
             "threshold": threshold, "n": n, "result": result, "detail": detail, **extra}
 
 
@@ -327,7 +327,9 @@ def main(argv=None, *, run=subprocess.run, which=None):
             except rm_common.Unavailable as error:
                 unavailable.append(error)
                 results.append(_result(g, "thin", detail=f"newrelic unavailable: {error}"))
-            except rm_common.UsageError as error:
+            except (rm_common.UsageError, KeyError) as error:
+                if isinstance(error, KeyError):
+                    error = rm_common.UsageError(f"gate {g.get('name')}: missing config key {error}")
                 rejected.append(error)
                 results.append(_result(g, "thin", detail=f"configuration error: {error}"))
         if rejected and not any(r.get("hard") for r in results):

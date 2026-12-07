@@ -16,6 +16,14 @@ DAY = 24 * H
 T = 1_800_000_000_000
 
 
+def lock_is_held(path):
+    try:
+        with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0), rm_common.state_lock(path):
+            return False
+    except rm_common.Locked:
+        return True
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -315,22 +323,21 @@ class LockTests(Base):
         self.lock = self.folder / "state.json.lock"
 
     def test_held_lock_refuses_and_leaves_state(self):
-        self.lock.write_text("other", encoding="utf-8")
         before = (self.folder / "state.json").read_bytes()
-        with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0.05):
+        with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0.05), \
+                rm_common.state_lock(self.folder / "state.json"):
             code, _ = self.run_cmd("open-trip", "--kind", "x", "--summary", "y")
         self.assertEqual(code, 1)
         self.assertIn("locked", self.err)
         self.assertEqual((self.folder / "state.json").read_bytes(), before)
-        self.assertTrue(self.lock.exists())
 
-    def test_stale_lock_is_broken(self):
+    def test_leftover_lock_file_from_a_dead_holder_does_not_block(self):
         self.lock.write_text("crashed", encoding="utf-8")
-        old = self.lock.stat().st_mtime - rm_common.LOCK_STALE_S - 5
+        old = self.lock.stat().st_mtime - 86400
         os.utime(self.lock, (old, old))
         code, _ = self.run_cmd("open-trip", "--kind", "x", "--summary", "y")
         self.assertEqual(code, 0)
-        self.assertFalse(self.lock.exists())
+        self.assertFalse(lock_is_held(self.folder / "state.json"))
 
 
 class LeaseTests(Base):
@@ -394,7 +401,7 @@ class FinishAndAtomicTests(Base):
         self.assertNotEqual(code, 0)
         self.assertEqual((self.folder / "state.json").read_bytes(), before)
         json.loads(before)
-        self.assertEqual(sorted(p.name for p in self.folder.iterdir()),
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir() if p.name != "state.json.lock"),
                          ["config.json", "plan.md", "state.json"])
 
     def test_registry_dir_env_override_wins_and_fallback_is_under_claude(self):
@@ -409,20 +416,20 @@ class FinishAndAtomicTests(Base):
         def spy(path, obj, **kwargs):
             if pathlib.Path(path).name == "active.json":
                 seen["plan"] = self.state()["plan"]
-                seen["locked"] = (self.home / "active.json.lock").exists()
+                seen["locked"] = lock_is_held(self.home / "active.json")
             return real(path, obj, **kwargs)
 
         with mock.patch.object(rm_common, "write_json_atomic", side_effect=spy):
             self.assertEqual(self.run_cmd("approve", "--quote", "go")[0], 0)
         self.assertIsNotNone(seen["plan"])
         self.assertTrue(seen["locked"])
-        self.assertFalse((self.home / "active.json.lock").exists())
+        self.assertFalse(lock_is_held(self.home / "active.json"))
 
     def test_held_registry_lock_refuses_registration(self):
         self.run_cmd("init")
         self.home.mkdir(parents=True)
-        (self.home / "active.json.lock").write_text("other", encoding="utf-8")
-        with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0.05):
+        with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0.05), \
+                rm_common.state_lock(self.home / "active.json"):
             code, _ = self.run_cmd("approve", "--quote", "go")
         self.assertEqual(code, 1)
         self.assertFalse((self.home / "active.json").exists())

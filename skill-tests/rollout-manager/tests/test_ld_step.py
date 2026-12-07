@@ -418,18 +418,26 @@ class AuthorityTests(StepBase):
             with self.subTest(how=how):
                 folder = self.folder(state=self.state_at(pct))
                 ld = fakes.FakeLd(fakes.flag_json(fallthrough_pct=pct))
-                lock = pathlib.Path(f"{folder / 'state.json'}.lock")
+                state_path = folder / "state.json"
+
+                def lock_is_held():
+                    try:
+                        with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0), rm_common.state_lock(state_path):
+                            return False
+                    except rm_common.Locked:
+                        return True
+
                 seen = []
 
                 def run(argv, **kwargs):
-                    seen.append(lock.exists())
+                    seen.append(lock_is_held())
                     return ld(argv, **kwargs)
 
                 real = rm_common.write_json_atomic
 
                 def write(path, obj, **kw):
                     if pathlib.Path(path).name == "state.json":
-                        seen.append(lock.exists())
+                        seen.append(lock_is_held())
                     return real(path, obj, **kw)
 
                 with mock.patch.object(rm_common, "write_json_atomic", write):
@@ -437,7 +445,7 @@ class AuthorityTests(StepBase):
                                                 comment="c", owner_id=OWNER, run=run, ldcli="ldcli", clock=clock)
                 self.assertEqual(code, 0, result)
                 self.assertTrue(seen and all(seen), seen)
-                self.assertFalse(lock.exists())
+                self.assertFalse(lock_is_held())
 
     def test_step_refused_while_another_process_holds_the_state_lock(self):
         folder = self.folder(state=self.state_at(10))

@@ -169,6 +169,39 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertEqual(out["strays_on_new_path"], ["s-3"])
 
+    def test_off_ignores_sampled_contexts_served_by_another_rule(self):
+        cfg = self.config()
+        flag = fakes.flag_json(fallthrough_pct=0, rules=[fakes.rule("r-and", variation=1)])
+
+        def evaluate(context):
+            if context["key"] == "i-1":
+                return True, "TARGET_MATCH", ""
+            if context["key"] == "s-3":
+                return True, "RULE_MATCH", "r-android"
+            return False, "FALLTHROUGH", ""
+
+        code, out = self.run_main(cfg, fakes.FakeLd(flag, evaluator=evaluate))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["strays_on_new_path"], [])
+
+    def test_evaluation_error_is_unchecked_not_served(self):
+        for bad in ((None, "FALLTHROUGH"), (False, "ERROR")):
+            cfg = self.config()
+            flag = self.flag()
+
+            def evaluate(context, bad=bad):
+                if context["key"] == "x-1":
+                    return bad[0], bad[1], ""
+                return True if context["key"] == "i-1" else False, "FALLTHROUGH", ""
+
+            code, out = self.run_main(cfg, fakes.FakeLd(flag, evaluator=evaluate))
+            self.assertEqual(code, 64, bad)
+
+    def test_evaluate_rejects_non_boolean_value(self):
+        ld = fakes.FakeLd(fakes.flag_json(), evaluator=lambda c: (None, "FALLTHROUGH", ""))
+        with self.assertRaises(rm_common.UsageError):
+            ld_served.evaluate(fakes.example_config(), {"kind": "user", "key": "k"}, run=ld, ldcli="ldcli")
+
     def test_sample_override_limits_contexts(self):
         ld = fakes.FakeLd(self.flag(), evaluator=evaluator(2))
         code, out = self.run_main(self.config(), ld, extra=["--sample", "20"])

@@ -141,21 +141,37 @@ class RmCommonTests(unittest.TestCase):
                 self.assertTrue((self.dir / "state.json.lock").exists())
         self.assertEqual(failures, [])
 
-    def test_state_lock_ignores_unlink_failure_after_body(self):
+    def test_state_lock_ignores_unlock_failure_after_body(self):
         state = self.dir / "state.json"
-        with mock.patch.object(pathlib.Path, "unlink", side_effect=PermissionError("scanner")):
+        with mock.patch.object(rm_common, "_os_unlock", side_effect=OSError("gone")):
             with rm_common.state_lock(state):
                 pass
 
-    def test_state_lock_waits_when_stale_check_is_denied(self):
+    def test_state_lock_does_not_evict_a_live_holder_however_old_the_lock_file(self):
         state = self.dir / "state.json"
         lock = self.dir / "state.json.lock"
-        lock.write_text("1", encoding="utf-8")
-        with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0):
-            with mock.patch.object(pathlib.Path, "stat", side_effect=PermissionError("denied")):
+        with rm_common.state_lock(state):
+            os.utime(lock, (1, 1))
+            with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0):
                 with self.assertRaises(rm_common.Locked):
                     with rm_common.state_lock(state):
                         pass
+            self.assertTrue(lock.exists())
+
+    def test_state_lock_keeps_lock_file_and_can_be_retaken_after_release(self):
+        state = self.dir / "state.json"
+        with rm_common.state_lock(state):
+            pass
+        self.assertTrue((self.dir / "state.json.lock").exists())
+        with rm_common.state_lock(state):
+            pass
+
+    def test_state_lock_is_taken_over_when_the_holder_leaves_a_lock_file_behind(self):
+        state = self.dir / "state.json"
+        (self.dir / "state.json.lock").write_text("12345", encoding="utf-8")
+        with mock.patch.object(rm_common, "LOCK_TIMEOUT", 0):
+            with rm_common.state_lock(state):
+                pass
 
     def test_state_lock_raises_locked_when_create_is_denied_and_no_lock_file(self):
         state = self.dir / "state.json"

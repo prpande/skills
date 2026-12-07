@@ -64,6 +64,10 @@ def evaluate(config, context, *, run=subprocess.run, ldcli="ldcli"):
     if item is None:
         raise rm_common.UsageError(f"flag {flag['key']!r} missing from evaluate-instance results")
     reason = item.get("reason") or {}
+    if reason.get("kind") == "ERROR" or reason.get("errorKind") or not isinstance(item.get("_value"), bool):
+        raise rm_common.UsageError(f"evaluating flag {flag['key']!r} for context {context.get('key')!r} gave no "
+                                   f"Boolean value (reason {reason.get('kind')!r}, error {reason.get('errorKind')!r}); "
+                                   "served values are unchecked")
     return {"value": item.get("_value"), "reason_kind": reason.get("kind"), "rule_id": reason.get("ruleID") or ""}
 
 
@@ -162,7 +166,7 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms):
     exempt_keys = {e["key"] for e in config["contexts"].get("internal", [])}
     strays = [s["key"] for s in sampled
               if pct <= 0 and s["value"] == new_value and s["key"] not in exempt_keys
-              and not _reaches_moving_part(s, flag_cfg["moving_part"])]
+              and s["reason_kind"] == "TARGET_MATCH"]
     ok = all(c["ok"] for c in internal + excluded) and sample_ok and not strays
     summary = {"pct": pct, "internal": internal, "excluded": excluded, "strays_on_new_path": strays,
                "sample": {"n": len(sampled), "considered": len(considered), "hits": hits,

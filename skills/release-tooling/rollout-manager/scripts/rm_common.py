@@ -12,6 +12,13 @@ import sys
 import tempfile
 import time
 
+try:
+    import msvcrt
+    fcntl = None
+except ImportError:
+    msvcrt = None
+    import fcntl
+
 SCHEMA_VERSION = 1
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 REPLACE_RETRIES = 5
@@ -75,39 +82,52 @@ class Locked(Exception):
 
 
 LOCK_TIMEOUT = 10.0
-LOCK_STALE_S = 600
+
+
+def _try_os_lock(fd):
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _os_unlock(fd):
+    if msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 @contextlib.contextmanager
 def state_lock(path, *, sleep=time.sleep):
+    """Hold an OS advisory lock on `<path>.lock`; the OS frees it if the holder dies.
+
+    The lock file is never deleted, so a waiter cannot evict a live holder.
+    """
     lock = pathlib.Path(f"{path}.lock")
     deadline = time.monotonic() + LOCK_TIMEOUT
     while True:
+        fd = None
         try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            fd = os.open(lock, os.O_CREAT | os.O_RDWR)
+            _try_os_lock(fd)
             break
-        except (FileExistsError, PermissionError) as error:
-            try:
-                if time.time() - lock.stat().st_mtime > LOCK_STALE_S:
-                    lock.unlink()
-                    continue
-            except FileNotFoundError:
-                if isinstance(error, FileExistsError):
-                    continue
-            except PermissionError:
-                pass
+        except OSError:
+            if fd is not None:
+                os.close(fd)
             if time.monotonic() >= deadline:
                 raise Locked(f"{path} is locked by another process ({lock})") from None
             sleep(0.05)
     try:
-        os.write(fd, str(os.getpid()).encode())
-        os.close(fd)
         yield
     finally:
         try:
-            lock.unlink()
+            _os_unlock(fd)
         except OSError:
             pass
+        os.close(fd)
 
 
 def load_doc(path, kind):

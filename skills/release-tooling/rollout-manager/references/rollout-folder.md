@@ -12,6 +12,7 @@ local git and never pushed. If there is no effort folder, ask where.
 | `checks/<window-end>.md` | session | one report per check (see `reporting.md`) |
 | `decisions.md` | session | one row per question to the user |
 | `ld-snapshots/<version>.json` | `ld_step.py` | the full flag JSON before each write |
+| `state.json.lock` | scripts only | the OS lock that serialises writers; left in place, safe to ignore, never delete while a script runs |
 
 Never edit `state.json` by hand or with an editor tool. Every change goes
 through a script, so the record of approvals and steps stays trustworthy.

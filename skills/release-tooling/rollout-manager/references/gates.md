@@ -123,9 +123,10 @@ approves. Record every created id, then read each one back.
 | `hard` | hard thresholds above; flag-off under the grant | 2 |
 | `thin` | too little data, a cap hit, or no gates; not clean, not a trip | 3 |
 
-A gate whose query is rejected exits 64 with no verdict, unless another gate
-already gave `hard`. Then the `hard` verdict is reported, the rejected gate
-counts as `thin`, and `config_errors` lists the rejection.
+A gate whose query is rejected, or that lacks a required key such as `source`,
+exits 64 with no verdict, unless another gate already gave `hard`. Then the
+`hard` verdict is reported, the bad gate counts as `thin`, and `config_errors`
+lists the problem.
 
 The session can disagree with a script verdict only by recording a
 `--session-verdict` with a `--reason`. A script `trip` or `hard` opens a trip
