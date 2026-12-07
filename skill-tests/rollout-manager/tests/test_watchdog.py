@@ -239,6 +239,7 @@ class NotifyAndInstallTests(unittest.TestCase):
             code = watchdog.install(platform="win32", run=lambda a, **k: next(results),
                                     python_exe=r"C:\Py\python.exe", script_path="w.py", task_name="rm")
         self.assertEqual(code, 1)
+        self.assertIn("rm was created but without battery settings", err.getvalue())
 
     def test_install_posix_prints_cron_line(self):
         out = io.StringIO()

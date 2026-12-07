@@ -148,7 +148,11 @@ def install(*,platform=sys.platform, run=subprocess.run, python_exe=sys.executab
         return code
     battery = run(["powershell", "-NoProfile", "-NonInteractive", "-Command", BATTERY_SETTINGS],
                   env={**os.environ, "RM_TASK": task_name}, **_SCHTASKS_KWARGS)
-    return _scheduler_result("install (battery settings)", battery)
+    code = _scheduler_result("install (battery settings)", battery)
+    if code != 0:
+        print(f"task {task_name} was created but without battery settings; rerun install to retry",
+              file=sys.stderr)
+    return code
 
 
 def uninstall(*, platform=sys.platform, run=subprocess.run, task_name=DEFAULT_TASK):

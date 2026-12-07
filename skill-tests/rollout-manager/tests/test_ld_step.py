@@ -244,7 +244,9 @@ class OffAndBucketingTests(StepBase):
         self.assertEqual(code, 0, result)
         self.assertEqual(ld.updates, [])
         self.assertEqual(result["version"], 5)
-        self.assertEqual(self.read_state(folder)["flag_version"], 5)
+        state = self.read_state(folder)
+        self.assertEqual(state["flag_version"], 5)
+        self.assertEqual(state["steps"], self.state_at(10)["steps"])
 
     def test_live_rollout_bucketing_is_kept(self):
         config = fakes.example_config()
@@ -486,7 +488,7 @@ class WriteFailureTests(StepBase):
         self.assertEqual(ld.updates, [])
         state = self.read_state(folder)
         self.assertEqual(state["flag_version"], 5)
-        self.assertEqual(state["steps"][-1]["how"], "off")
+        self.assertEqual(state["steps"], self.state_at(0)["steps"])
 
     def test_state_save_failure_after_write_exits_2(self):
         folder = self.folder(state=self.state_at(10))

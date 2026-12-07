@@ -203,6 +203,8 @@ def step(folder, to_pct, *, expect_version, comment, how, quote=None, env_overri
         result["outside_change"] = f"the flag was at v{known} in state.json, not v{before['version']}; adopt it"
     if problems:
         return 2, {**result, "result": "assert failed", "problems": problems}
+    if unchanged:
+        return 0, {**result, "result": "verified"}
     saved_version = known if outside_edit else after["version"]
     not_saved = s.save(saved_version, target, {"from": ld_state.pct_of(live), "to": to_pct,
                                                "version": after["version"], "at": clock(), "how": how,
