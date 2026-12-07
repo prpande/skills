@@ -180,7 +180,9 @@ version they don't know.
 
 ### 4.2 `state.json` (outline)
 
-- `plan`: `approved_at`, `approved_by_quote` (the user's words), `plan_sha`
+The skill's `references/rollout-folder.md` holds the exact keys.
+
+- `plan`: `approved_at`, `quote` (the user's words), `plan_sha`
   and `config_sha` at approval.
 - `calibrated`: `false` until the user accepts a check whose window
   starts after approval; then the time and the quote. Accepting
@@ -188,14 +190,18 @@ version they don't know.
   since calibration usually adjusts thresholds.
 - `flag_version`: the last version the skill wrote or verified.
 - `flag_weights`: the moving part's weights at that version; `ld_step.py`
-  refuses when the live weights differ.
-- `steps[]`: `from`, `to`, `version`, `at`, `how` (`auto` | `go` with quote
-  | `adopted`).
-- `checks[]`: `window_start`, `window_end` (epoch ms), `verdict`,
-  `report` path.
-- `last_end`: end of the last checked window.
-- `open_trips[]`: unresolved trips; any entry blocks automatic steps.
-- `lease`: `owner` (session name and id), `heartbeat_at`.
+  refuses an `auto` or `go` step when the live weights differ. `off`
+  checks only the live version it was given.
+- `steps[]`: `from`, `to`, `version`, `at`, `how` (`init` | `auto` | `go`
+  with quote | `off` | `adopted`), `quote`.
+- `checks[]`: `start`, `end` (epoch ms), `verdict`, `session_verdict` and
+  `reason` when the session's differs, `report` path.
+- `uncovered[]`: windows that could not be checked, with why.
+- `last_end`: end of the last checked or uncovered window.
+- `trips[]`: every trip with `opened_at`, `kind`, `summary`, and
+  `resolved_at`/`resolution`; an unresolved one blocks automatic steps.
+- `lease`: `owner_name`, `owner_id` (session name and id), `heartbeat_at`.
+- `done`: set by `finish`.
 
 ## 5. Modes
 
@@ -225,7 +231,9 @@ version they don't know.
    serves the new path goes to 100% when turned on: set the weights to 0
    before turning it on. `ld_step.py init` does this in order (weights to
    0, add the internal targets, turn on), each write guarded and
-   asserted, and runs only on the user's go. Verify in test first.
+   asserted, and runs only on the user's go. It refuses a flag that is
+   already on and serving the new path to ordinary contexts: that rollout
+   is in flight and goes to `adopt`. Verify in test first.
 7. Write `plan.md`, `config.json`, initial `state.json`. Present the plan
    with the case against it. When the user approves,
    `rollout_state.py approve` records the quote and both hashes. Arm the
@@ -255,8 +263,10 @@ The scheduled pass. For each rollout this session holds the lease on:
    `adopt`. The health check below still runs, and `off` under the grant
    still works against the live version; only steps are blocked.
 3. If a check is due (cadence) run it from `last_end` to now, splitting
-   windows longer than the cadence into cadence-sized windows so a missed
-   night is checked interval by interval. Record any window that cannot be
+   the span into whole cadence-sized windows so a missed night is checked
+   interval by interval; a trailing partial interval waits for the next
+   tick. A window never spans a step flip: it closes at the flip and is
+   checked against the step in force. Record any window that cannot be
    checked (for example past New Relic retention) as uncovered.
 4. Write the check report. A trip or hard failure notifies the user
    immediately (section 10); a hard failure under the grant goes to `off`.
@@ -392,8 +402,10 @@ The session may downgrade a `hard` or `trip` only by adding an
 exclusion with evidence. Exclusions live in `config.json`, so adding one
 changes the config hash and blocks automatic steps until the user
 re-approves. `rollout_state.py record-check` stores the script verdict
-and, when the session's differs, the session verdict with its reason. The
-session never upgrades `thin` to `clean`.
+and, when the session's differs, the session verdict with its reason,
+beside it and never in its place: a script `trip` or `hard` always opens
+a trip, and `off` under the grant acts on a script `hard` whatever the
+session says. The session never upgrades `thin` to `clean`.
 
 ### 6.6 NRQL rules the scripts enforce
 
@@ -402,8 +414,11 @@ session never upgrades `thin` to `clean`.
 - A raw pull that returns exactly the cap is split in half recursively; a
   `FACET` result that returns exactly its `LIMIT` is reported capped
   (verdict `thin`) unless the query is a ranking.
-- Percentiles are reported with their n, per interval beside cumulative,
-  so a late regression is not diluted and bucket snapping is visible.
+- A `raw` query must say `LIMIT MAX`; without it New Relic truncates
+  silently, so the script exits 64.
+- Percentiles are reported with their n. The script reports each
+  interval; `tick` runs the cumulative query beside it, so a late
+  regression is not diluted and bucket snapping is visible.
 - Never `FACET` with `TIMESERIES` (the CLI fails with empty output); use
   `dateOf`/`hourOf` facets or `cases()` windows.
 - Gate signals come from events or attributes, or INFO-level logs; never
@@ -422,7 +437,8 @@ prints each condition and its value:
    after a trip.
 5. No open trip.
 6. The dwell for the current step has passed since the step's flip time.
-7. Every window since the flip time is checked (no uncovered window),
+7. Every window since the flip time is checked (no uncovered window);
+   for an adopted rung, since plan approval, as nothing watched it before,
    the last check covering at least one full cadence interval is `clean`,
    and that check ended within the last two cadence intervals.
 8. Now is inside `step_window_utc` on a `step_days` day.
@@ -454,8 +470,9 @@ re-approves.
 ### 8.1 Watchdog
 
 - `rollout_state.py approve` adds the rollout folder to a user-level
-  registry (`~/.claude/rollout-manager/active.json`); `cleanup` and a
-  stopped rollout remove it.
+  registry (`~/.claude/rollout-manager/active.json`);
+  `rollout_state.py finish` removes it, run by `cleanup` or when the user
+  stops a rollout for good. A rollout at 0% after `off` stays registered.
 - `watchdog.py check`, run by the OS scheduler every 15 minutes, reads
   each registered `state.json` and alerts when the lease heartbeat is
   older than two cadence intervals of that rollout's current step. It
@@ -523,12 +540,18 @@ on stdout and a short human line on stderr.
 | Script | Contract |
 |---|---|
 | `ld_state.py --config <c>` | prints normalised state: on, version, moving part weights, every rule (id, description, clauses, serve), targets, prerequisites. Read-only. |
-| `ld_step.py --config <c> --state <s> --to <pct> --expect-version <v> --comment <text>` | snapshots the flag, refuses if the live version or the moving part's weights differ from expected, sends one semantic patch (`updateFallthroughVariationOrRollout` or `updateRuleVariationOrRollout`, keeping context kind and bucket-by), re-reads, asserts version +1 and only the moving part changed, updates `state.json`. The guard is read-compare-write, so a change landing between read and write shows up in the post-write assert. Exit 0 done, 1 refused, 2 written but the assert failed (report at once). `ld_step.py init` runs the step-0 sequence of section 5.1. |
-| `ld_served.py --config <c> [--sample <n>]` | evaluates internal, excluded and sampled ordinary contexts, each built with the `bucket_by` attribute and every attribute the flag's rule clauses read; prints each context's served value and reason; compares the sampled share with the step within a binomial tolerance. Exit 0 as expected, 1 not. |
-| `nr_gate.py --config <c> --since <ms> --until <ms>` | runs the gates with section 6.6 rules; prints per-rule results and the verdict; exit per 6.5. Never touches LaunchDarkly. |
-| `rollout_state.py <sub>` | `init`, `approve` (quote and hashes), `calibrate` (quote, re-binds hashes), `windows` (due windows from `last_end`), `record-check`, `coverage`, `lease claim\|refresh\|release`, `open-trip`, `resolve-trip`. Atomic writes (temp file + rename, retry on Windows sharing errors). |
-| `policy.py --config <c> --state <s> --now <ms> --live-version <v>` | section 7; exit 0 allowed, 1 not allowed (prints why). |
-| `watchdog.py check\|install\|uninstall [--registry <dir>] [--now <ms>]` | section 8.1. `check` exits 0 with nothing stale, 1 when it alerted. The notifier is an injected callable so tests send nothing. |
+| `ld_step.py step --folder <f> --to <pct> --expect-version <v> --comment <text> --how auto\|go\|off [--quote <text>] [--environment <env>]` | snapshots the flag, refuses if the live version differs from `--expect-version`; for `auto` and `go` also when it differs from `state.flag_version` or the moving part's weights differ from `flag_weights`. Enforces step authority itself: `go` needs the user's quote; `auto` re-runs the section 7 policy and accepts only its next rung, and refuses a moving part that serves a fixed variation (`go` and `off` convert it into a rollout). Sends one semantic patch (`updateFallthroughVariationOrRollout` or `updateRuleVariationOrRollout`, keeping context kind and bucket-by), re-reads, asserts version +1 and only the moving part changed, then updates `state.json` under a lock (section 12.1). The guard is read-compare-write, so a change landing between read and write shows up in the post-write assert. Exit 0 done, 1 refused (nothing written), 2 the flag may have changed and something is wrong; its result says `assert failed`, `verified, not saved` or `unknown` (a failed write whose re-read also failed); report at once. 64 usage, 66 ldcli unavailable. `ld_step.py init --folder <f> --quote <text>` runs the step-0 sequence of section 5.1. `--environment` points either at a test environment. |
+| `ld_served.py --config <c> [--sample <n>]` | evaluates internal, excluded and sampled ordinary contexts, each built with the `bucket_by` attribute and every attribute the flag's rule clauses read; prints each context's served value and reason; compares the share of sampled contexts that reach the moving part with the step within a binomial tolerance. A context missing an attribute a clause reads is a config error (64). Exit 0 as expected, 1 not. |
+| `nr_gate.py --config <c> --since <ms> --until <ms> --step <pct>` | runs the gates with section 6.6 rules against the step in force for that window; prints per-rule results and the verdict; exit per 6.5. Never touches LaunchDarkly. |
+| `rollout_state.py <sub> --folder <f>` | `init`, `approve` (quote and hashes), `calibrate` (quote, re-binds hashes), `windows` (due windows from `last_end`, each `[start, end, step]`), `record-check`, `record-uncovered`, `adopt-baseline`, `lease claim\|refresh\|release`, `open-trip`, `resolve-trip`, `finish`. Coverage is reported by `policy.py`. Every read-modify-write runs under the lock of section 12.1; a held lock exits 1. Atomic writes (temp file + rename, retry on Windows sharing errors). |
+| `policy.py --folder <f> --now <ms> --live-version <v>` | section 7; exit 0 allowed, 1 not allowed (prints why). |
+| `watchdog.py check\|install\|uninstall [--registry <dir>] [--now <ms>]` | section 8.1. `check` exits 1 when it raised a new stale alert, 0 otherwise (a rollout still stale after its first alert, or a recovery notice); a `--registry` that is not a folder is 64. A rollout with no lease or an unreadable state counts as stale. The notifier is an injected callable so tests send nothing. |
+
+### 12.1 State lock
+
+Writers of `state.json` take `<state>.lock`, created exclusively. A
+writer waits up to 10 seconds; a lock older than 10 minutes is broken as
+stale. `ld_step.py` re-reads the state under the lock before saving.
 
 `skills/pr-tooling/pr-autopilot/scripts/nrql.py` already does newrelic
 CLI discovery and account resolution. Use it as the pattern; `rm_common.py`

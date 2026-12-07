@@ -42,6 +42,14 @@ class RenderTests(unittest.TestCase):
         with self.assertRaises(rm_common.UsageError):
             nr_gate.render("SELECT x FROM T WHERE s IN ({sites}) SINCE {since} UNTIL {until}", T, T + H)
 
+    def test_date_or_hour_facet_needs_utc_timezone(self):
+        for template in ("SELECT count(*) FROM T FACET hourOf(timestamp) SINCE {since} UNTIL {until} LIMIT 48",
+                         "SELECT count(*) FROM T FACET dateOf(timestamp) SINCE {since} UNTIL {until} LIMIT 9"):
+            with self.assertRaises(rm_common.UsageError):
+                nr_gate.render(template, T, T + H)
+            self.assertIn("WITH TIMEZONE 'UTC'",
+                          nr_gate.render(template + " WITH TIMEZONE 'UTC'", T, T + H))
+
     def test_render_fills_sites_and_exclusions(self):
         text = nr_gate.render("SELECT x FROM T WHERE s IN ({sites}) {exclusions} SINCE {since} UNTIL {until}",
                               T, T + H, sites=["1", "o'k"], exclusions="AND NOT (a = 1)")

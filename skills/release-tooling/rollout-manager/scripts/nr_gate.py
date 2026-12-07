@@ -38,6 +38,9 @@ def render(template, since, until, *, sites=None, exclusions=""):
         raise rm_common.UsageError(f"query must use SINCE {{since}} UNTIL {{until}}: {template}")
     if re.search(r"\bFACET\b", template, re.I) and re.search(r"\bTIMESERIES\b", template, re.I):
         raise rm_common.UsageError("FACET with TIMESERIES breaks the newrelic CLI; use dateOf/hourOf facets")
+    if (re.search(r"\b(dateOf|hourOf)\s*\(", template, re.I)
+            and not re.search(r"\bWITH\s+TIMEZONE\s+'UTC'", template, re.I)):
+        raise rm_common.UsageError(f"a dateOf/hourOf facet needs WITH TIMEZONE 'UTC': {template}")
     if "{sites}" in template and sites is None:
         raise rm_common.UsageError("query uses {sites} but no site list was given")
     text = template.replace("{since}", str(since)).replace("{until}", str(until))

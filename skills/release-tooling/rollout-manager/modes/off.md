@@ -31,3 +31,8 @@ report-only. Those never trigger `off` without the user's words.
 
 Turning the flag path back on is a `go` step (`modes/step.md`) to a
 percentage the user names. It is never automatic.
+
+At 0% the rollout is paused, not over: ticks and the watchdog keep running.
+When the user says the rollout is stopped for good, run
+`rollout_state.py finish --folder <f> --quote "<the user's words>"`, which
+releases the lease and removes it from the watchdog registry.

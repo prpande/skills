@@ -115,8 +115,8 @@ needs re-approval. The session never records `clean` over `thin`, and
 
 ## NRQL rules `nr_gate.py` enforces
 
-- Explicit `SINCE`/`UNTIL` in epoch ms. Use `WITH TIMEZONE 'UTC'` when
-  faceting by date or hour.
+- Explicit `SINCE`/`UNTIL` in epoch ms. A `dateOf`/`hourOf` facet without
+  `WITH TIMEZONE 'UTC'` exits 64.
 - A `raw` query must end in `LIMIT MAX`; without it New Relic returns 100
   rows and says nothing, so `nr_gate.py` exits 64.
 - A raw pull that returns exactly 5,000 rows is split in half recursively.
