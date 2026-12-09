@@ -43,6 +43,14 @@ Find the daily volume per affected endpoint and the daily peak hour. Set
 write path with too little volume for rates gets the write-path gate in
 `references/gates.md`.
 
+From the volume, write down in the plan:
+- the hard rule as it applies: with fewer than `hard.min_rows_for_rate`
+  flag-path rows per window, an error trips but only errors at 2+ sites
+  turn the flag off;
+- the steps whose windows will be `short`, and how many days each needs to
+  reach every gate's `min_n` across the step. Those steps wait for the
+  user's go until a pooled check is clean.
+
 ## 4. Build the ladder from duration and impact
 
 - **Steps.** Default: 1 → 10 → 25 → 50 → 75 → 100. `low` impact may drop

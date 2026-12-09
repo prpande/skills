@@ -114,9 +114,15 @@ class RuleTests(unittest.TestCase):
                 with self.subTest(rule=rule, value=value):
                     result, _ = evaluate(self.agg_gate(rule, threshold), self.agg(value, 1000))
                     self.assertEqual(result["result"], expected, result)
-            with self.subTest(rule=rule, thin=True):
+            with self.subTest(rule=rule, short=True):
                 result, _ = evaluate(self.agg_gate(rule, threshold), self.agg(1, 9))
-                self.assertEqual(result["result"], "thin")
+                self.assertEqual(result["result"], "short")
+
+    def test_max_count_above_threshold_fails_below_min_n(self):
+        result, _ = evaluate(self.agg_gate("max_count", 0, min_n=50), self.agg(1, 4))
+        self.assertEqual(result["result"], "fail")
+        result, _ = evaluate(self.agg_gate("max_count", 0, min_n=50), self.agg(0, 4))
+        self.assertEqual(result["result"], "short")
 
     def test_ratio_rules(self):
         for rule, key in (("max_ratio_vs_control", "control"), ("max_ratio_vs_baseline", "baseline")):
@@ -129,7 +135,7 @@ class RuleTests(unittest.TestCase):
             with self.subTest(rule=rule):
                 self.assertEqual(evaluate(gate, rows)[0]["result"], "pass")
                 self.assertEqual(evaluate(gate, lambda q, s, u: rows(q, s, u, 151))[0]["result"], "fail")
-                self.assertEqual(evaluate(gate, lambda q, s, u: [{"value": 1, "n": 49}])[0]["result"], "thin")
+                self.assertEqual(evaluate(gate, lambda q, s, u: [{"value": 1, "n": 49}])[0]["result"], "short")
 
     def test_max_rate_per(self):
         gate = self.agg_gate("max_rate", 5, per=1000)
@@ -389,14 +395,39 @@ class HardTests(unittest.TestCase):
         with self.assertRaises(rm_common.UsageError):
             evaluate(gate, lambda q, s, u: [{"facet": "h1", "value": 90}])
 
-    def test_errors_empty_n_source_is_thin_even_with_min_n_zero(self):
+    def test_errors_empty_n_source_is_short_even_with_min_n_zero(self):
         gate = self.gate()
         for total_rows in ([], [{"value": 0}]):
             def rows(q, s, u, total_rows=total_rows):
                 return [] if "status = 500" in q else total_rows
             result, _ = evaluate(gate, rows)
-            self.assertEqual(result["result"], "thin")
+            self.assertEqual(result["result"], "short")
             self.assertFalse(result["hard"])
+
+    def test_errors_below_min_n_or_without_rows_still_trip(self):
+        gate = dict(self.gate(), min_n=50)
+        for total in (0, 4):
+            with self.subTest(total=total):
+                result, _ = evaluate(gate, self.rows({"s1": 1}, total=total))
+                self.assertEqual(result["result"], "fail")
+                self.assertFalse(result["hard"])
+        result, _ = evaluate(gate, self.rows({}, total=4))
+        self.assertEqual(result["result"], "short")
+
+    def test_rate_prong_counts_only_from_min_rows_for_rate(self):
+        result, _ = evaluate(self.gate(), self.rows({"s1": 1}, total=4))
+        self.assertEqual(result["result"], "fail")
+        self.assertFalse(result["hard"])
+        result, _ = evaluate(self.gate(), self.rows({"s1": 2}, total=999))
+        self.assertFalse(result["hard"])
+        result, _ = evaluate(self.gate(), self.rows({"s1": 2}, total=1000))
+        self.assertTrue(result["hard"])
+        cfg = config()
+        cfg["hard"]["min_rows_for_rate"] = 4
+        result, _ = evaluate(self.gate(), self.rows({"s1": 1}, total=4), cfg=cfg)
+        self.assertTrue(result["hard"])
+        result, _ = evaluate(self.gate(), self.rows({"s1": 1, "s2": 1}, total=4))
+        self.assertTrue(result["hard"])
 
 
 class VerdictAndMainTests(unittest.TestCase):
@@ -406,6 +437,18 @@ class VerdictAndMainTests(unittest.TestCase):
         self.assertEqual(nr_gate.verdict([{"result": "fail"}, {"result": "pass", "hard": True}]), "hard")
         self.assertEqual(nr_gate.verdict([{"result": "pass"}]), "clean")
         self.assertEqual(nr_gate.verdict([]), "thin")
+        self.assertEqual(nr_gate.verdict([{"result": "pass"}, {"result": "short"}]), "short")
+        self.assertEqual(nr_gate.verdict([{"result": "short"}, {"result": "thin"}]), "thin")
+        self.assertEqual(nr_gate.verdict([{"result": "short"}, {"result": "fail"}]), "trip")
+
+    def test_short_window_exits_4(self):
+        nr = fakes.FakeNr(lambda q, s, u: [{"value": 1, "n": 3}])
+        cfg = self.two_gates()
+        for gate in cfg["gates"]:
+            gate["min_n"] = 10
+        code, out = self.run_main(cfg, nr)
+        self.assertEqual(code, 4)
+        self.assertEqual(json.loads(out)["verdict"], "short")
 
     def run_main(self, cfg, nr):
         with tempfile.TemporaryDirectory() as tmp:
@@ -524,10 +567,10 @@ class VerdictAndMainTests(unittest.TestCase):
                 nr_gate.main(["--config", "c.json", "--since", "1.5", "--until", "2", "--step", "10"])
         self.assertEqual(caught.exception.code, 64)
 
-    def test_zero_n_rate_gate_is_thin_not_a_crash(self):
+    def test_zero_n_rate_gate_is_short_not_a_crash(self):
         gate = RuleTests().agg_gate("max_rate", 5, min_n=0)
         result, _ = evaluate(gate, lambda q, s, u: [{"value": 0, "n": 0}])
-        self.assertEqual(result["result"], "thin")
+        self.assertEqual(result["result"], "short")
 
     def test_raw_source_without_limit_max_fails_at_config_load(self):
         gate = {"name": "p", "role": "extra", "rule": "max_count", "threshold": 1, "account": "main",

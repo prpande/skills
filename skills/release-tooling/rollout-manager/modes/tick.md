@@ -62,9 +62,15 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
    8. Script `trip`: push a notification and report "RULE TRIPPED".
    9. Script `hard`: push a notification and report. If `off` ran under the
       grant, stop this rollout's tick.
-3. Once a step has had at least one full window, also run the latency gates
-   from the flip time to the last window end. Report them beside the
-   per-interval values. This run is not recorded as a check.
+3. Once a step has had at least one full window:
+   - **Any check since the flip is `short`:** run `nr_gate.py` once over the
+     whole step, from the flip (from approval, for an adopted step) to the
+     last window end. Write `checks/pooled-<end epoch ms>.md`, then run
+     `rollout_state.py record-pooled --folder <f> --start <s> --end <e> --verdict <script verdict> --report <path>`.
+     Exit 64: stop and report. Exit 66: skip it this tick. Exit 2 here
+     never runs `off.md`; it opens a trip, so push a notification and report.
+   - **Otherwise:** run the latency gates over the same span and report them
+     beside the per-interval values. This run is not recorded.
 4. A window never spans a step. `windows` closes the open one at the flip and
    judges it at the old step, then starts the new cadence at the flip.
 
@@ -74,8 +80,10 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
 2. **Exit 0:** run `modes/step.md` with `how auto` and `--to` the policy's
    `next`. `ld_step.py` re-runs the policy and refuses any other target.
 3. **Exit 1:**
-   - **Only `within_auto_ceiling`, `not_after_trip` or `no_open_trip` fail:**
-     ask the user for the go, once, with the evidence and the case against.
+   - **Only `within_auto_ceiling`, `not_after_trip`, `no_open_trip` or
+     `pooled_evidence` fail:** ask the user for the go, once, with the
+     evidence and the case against. For `pooled_evidence`, give the pooled
+     rows and errors per gate, and name the gates still below `min_n`.
      Check `decisions.md` for an open question on this step first; don't ask
      twice. For an open trip, ask whether it is closed as well. If the user
      says it is, run

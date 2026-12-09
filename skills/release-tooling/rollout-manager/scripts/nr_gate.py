@@ -1,7 +1,7 @@
 """Run a rollout's New Relic gates over one window and print a verdict.
 
 Usage: nr_gate.py --config <config.json> --since <ms> --until <ms> --step <pct>
-Exit 0 clean, 1 trip, 2 hard, 3 thin, 64 config or usage error, 66 newrelic unavailable.
+Exit 0 clean, 1 trip, 2 hard, 3 thin, 4 short, 64 config or usage error, 66 newrelic unavailable.
 Never touches LaunchDarkly.
 """
 import argparse
@@ -15,7 +15,8 @@ import rm_common
 CAP = 5000
 SITE_CHUNK = 250
 DEFAULT_FACET_LIMIT = 10
-EXIT = {"clean": 0, "trip": 1, "hard": 2, "thin": 3}
+EXIT = {"clean": 0, "trip": 1, "hard": 2, "thin": 3, "short": 4}
+DEFAULT_MIN_ROWS_FOR_RATE = 1000
 RULES = ("max_count", "max_rate", "max_ratio_vs_baseline", "max_ratio_vs_control", "min_share", "max_share")
 SHARE_RULES = ("min_share", "max_share")
 SOURCE_KEYS = ("source", "baseline", "control", "n_source")
@@ -198,7 +199,8 @@ def errors_check(gate, since, until, *, config, query_fn):
         total = None
         denominator_problem = "rejected" if isinstance(error, rm_common.UsageError) else "unavailable"
     rate_pct = count / total * 100 if total else 0.0
-    hard = hard_by_sites or rate_pct > hard_cfg["max_rate_pct"]
+    rate_counts = total is not None and total >= hard_cfg.get("min_rows_for_rate", DEFAULT_MIN_ROWS_FOR_RATE)
+    hard = hard_by_sites or (rate_counts and rate_pct > hard_cfg["max_rate_pct"])
     excluded = []
     for e in exclusions:
         try:
@@ -211,12 +213,14 @@ def errors_check(gate, since, until, *, config, query_fn):
         else:
             excluded.append({"reason": e["reason"], "count": excluded_count})
     threshold = gate.get("threshold", 0)
-    if hard:
+    if hard or count > threshold:
         outcome = "fail"
-    elif counted["capped"] or total == 0 or _short(total, gate.get("min_n", 0)):
+    elif counted["capped"]:
         outcome = "thin"
+    elif total == 0 or _short(total, gate.get("min_n", 0)):
+        outcome = "short"
     else:
-        outcome = "fail" if count > threshold else "pass"
+        outcome = "pass"
     detail = (f"{count} countable errors at {len(sites)} sites, flag-path total and rate unknown: "
               f"denominator query {denominator_problem}" if total is None else
               f"{count} countable errors at {len(sites)} sites, {rate_pct:.3f}% of {total} flag-path rows")
@@ -266,9 +270,11 @@ def evaluate(gate, since, until, *, step_pct, config, query_fn):
     flag = run_source(gate["source"], since, until, query_fn=query_fn)
     if flag["capped"]:
         return _result(gate, "thin", n=flag["n"], detail="flag-path query hit its cap")
+    if rule == "max_count" and flag["value"] is not None and flag["value"] > threshold:
+        return _result(gate, "fail", flag["value"], threshold, flag["n"])
     needs_n = rule == "max_rate" or rule in SHARE_RULES
     if _short(flag["n"], min_n) or flag["value"] is None or (needs_n and not flag["n"]):
-        return _result(gate, "thin", n=flag["n"], detail=f"below min_n {min_n}")
+        return _result(gate, "short", n=flag["n"], detail=f"below min_n {min_n}")
     if rule == "max_count":
         value, ok = flag["value"], flag["value"] <= threshold
     elif rule == "max_rate":
@@ -285,7 +291,7 @@ def evaluate(gate, since, until, *, step_pct, config, query_fn):
         if other["capped"]:
             return _result(gate, "thin", n=flag["n"], detail="comparison query hit its cap")
         if _short(other["n"], min_n) or not other["value"]:
-            return _result(gate, "thin", n=flag["n"], detail=f"comparison side below min_n {min_n} or zero",
+            return _result(gate, "short", n=flag["n"], detail=f"comparison side below min_n {min_n} or zero",
                            other_n=other["n"])
         value = flag["value"] / other["value"]
         ok = value <= threshold
@@ -301,6 +307,8 @@ def verdict(results):
         return "trip"
     if not results or any(r["result"] == "thin" for r in results):
         return "thin"
+    if any(r["result"] == "short" for r in results):
+        return "short"
     return "clean"
 
 

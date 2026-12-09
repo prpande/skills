@@ -12,7 +12,8 @@ import rollout_state
 HARD_AUTO_CEILING = 50
 CONDITIONS = ["approved_and_unchanged", "calibrated", "version_matches", "within_auto_ceiling",
               "not_after_trip", "not_after_off", "no_open_trip", "dwell_passed", "coverage_complete",
-              "last_check_clean", "last_check_fresh", "in_step_window"]
+              "last_check_clean", "last_check_fresh", "in_step_window", "pooled_evidence"]
+PASSING = ("clean", "short")
 
 
 def next_step(config, state):
@@ -29,6 +30,19 @@ def in_step_window(config, now_ms):
 
 def _dwell_hours(config, pct):
     return config["ladder"]["dwell_hours"].get(f"{pct:g}", 24)
+
+
+def _pooled_evidence(state, since_flip, flip, watched_from, last):
+    if not any(rm_common.effective_verdict(c) == "short" for c in since_flip):
+        return True, "every check since the flip had min_n"
+    pooled = [p for p in state.get("pooled", []) if flip is not None and flip <= p["start"] <= watched_from]
+    if not pooled:
+        return False, "short checks since the flip and no pooled check over the step"
+    newest = pooled[-1]
+    span = f"pooled check {rm_common.iso_z(newest['start'])} to {rm_common.iso_z(newest['end'])}: {newest['verdict']}"
+    if last is None or newest["end"] < last["end"]:
+        return False, f"{span}, older than the last check"
+    return newest["verdict"] == "clean", span
 
 
 def decide(folder, *, now_ms, live_version):
@@ -75,11 +89,12 @@ def decide(folder, *, now_ms, live_version):
                          f"{(now_ms - dwell_since) / rm_common.HOUR:.1f} h of {_dwell_hours(config, current) if current is not None else '?'} h"
                          if dwell_since is not None else "no step yet"),
         "coverage_complete": (gaps == [], "no checks since the flip" if gaps is None else f"unchecked: {gaps or 'none'}"),
-        "last_check_clean": (last is not None and rm_common.effective_verdict(last) == "clean",
+        "last_check_clean": (last is not None and rm_common.effective_verdict(last) in PASSING,
                              f"last full-interval check: {rm_common.effective_verdict(last)}"
                              if last else "no full-interval check since the flip"),
         "last_check_fresh": (last is not None and now_ms - last["end"] <= 2 * cadence,
                              f"ended {(now_ms - last['end']) / rm_common.HOUR:.1f} h ago" if last else "no check"),
+        "pooled_evidence": _pooled_evidence(state, since_flip, flip, watched_from, last),
         "in_step_window": (in_step_window(config, now_ms),
                            f"{rm_common.weekday(now_ms)} {rm_common.iso_z(now_ms)[11:16]}Z vs "
                            f"{config['ladder']['step_days']} {config['ladder']['step_window_utc']}"),

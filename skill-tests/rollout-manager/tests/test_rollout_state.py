@@ -286,6 +286,52 @@ class RecordCheckTests(Base):
             self.assertEqual(code, 0)
         self.assertEqual([t["kind"] for t in rollout_state.open_trips(self.state())], ["trip", "hard"])
 
+    def test_short_window_is_recorded_and_never_clean(self):
+        args = ["--start", str(T), "--end", str(T + H), "--report", "r.md"]
+        self.assertEqual(self.run_cmd("record-check", *args, "--verdict", "short", "--session-verdict", "clean",
+                                      "--reason", "looks fine", now=T + H)[0], 1)
+        self.assertEqual(self.run_cmd("record-check", *args, "--verdict", "short", now=T + H)[0], 0)
+        self.assertEqual(self.state()["checks"][0]["verdict"], "short")
+        self.assertEqual(rollout_state.open_trips(self.state()), [])
+
+    def pooled(self, start, end, verdict="clean", now=None):
+        return self.run_cmd("record-pooled", "--start", str(start), "--end", str(end), "--verdict", verdict,
+                            "--report", "pooled.md", now=now or end)
+
+    def test_record_pooled_spans_the_step_without_touching_checks(self):
+        flip = T - DAY
+        self.put_state(steps=[{"from": None, "to": 1, "version": 5, "at": flip, "how": "go", "quote": "q"}])
+        code, out = self.pooled(flip, T)
+        self.assertEqual(code, 0, self.err)
+        state = self.state()
+        self.assertEqual(state["pooled"], [{"start": flip, "end": T, "verdict": "clean", "report": "pooled.md",
+                                            "recorded_at": T}])
+        self.assertEqual(state["checks"], [])
+        self.assertIsNone(state["last_end"])
+        self.assertEqual(out["recorded"]["verdict"], "clean")
+
+    def test_record_pooled_refusals(self):
+        flip = T - DAY
+        self.put_state(steps=[{"from": None, "to": 1, "version": 5, "at": flip, "how": "go", "quote": "q"}])
+        before = self.state()
+        for start, end, verdict in ((flip - H, T, "clean"), (flip, flip, "clean"), (flip, T, "fine")):
+            with self.subTest(start=start, end=end, verdict=verdict):
+                self.assertNotEqual(self.pooled(start, end, verdict)[0], 0)
+        self.assertNotEqual(self.pooled(flip, T + H, now=T)[0], 0)
+        self.assertEqual(self.state(), before)
+
+    def test_record_pooled_refused_before_any_step(self):
+        self.assertEqual(self.pooled(T - H, T)[0], 1)
+
+    def test_pooled_trip_or_hard_opens_a_trip(self):
+        flip = T - DAY
+        self.put_state(steps=[{"from": None, "to": 1, "version": 5, "at": flip, "how": "go", "quote": "q"}])
+        self.assertEqual(self.pooled(flip, T - H, "trip")[0], 0)
+        self.assertEqual(self.pooled(flip, T, "hard")[0], 0)
+        trips = rollout_state.open_trips(self.state())
+        self.assertEqual([t["kind"] for t in trips], ["trip", "hard"])
+        self.assertIn("pooled check", trips[0]["summary"])
+
     def test_trip_lifecycle(self):
         self.run_cmd("open-trip", "--kind", "outside-change", "--summary", "v9 written by someone else")
         trip = rollout_state.open_trips(self.state())[0]
@@ -531,6 +577,7 @@ class ValidateConfigTests(Base):
             "newrelic.retention_days": lambda c: c["newrelic"].update(retention_days=0),
             "hard.wrong_host_share": lambda c: c["hard"].pop("wrong_host_share"),
             "hard.max_rate_pct": lambda c: c["hard"].update(max_rate_pct="0.1"),
+            "hard.min_rows_for_rate": lambda c: c["hard"].update(min_rows_for_rate=-5),
             "exclusions[0].where": lambda c: c.update(exclusions=[{"reason": "r"}]),
             "flag_off_grant": lambda c: c.update(flag_off_grant="yes"),
             "hold_at_100_days": lambda c: c.update(hold_at_100_days=-1),

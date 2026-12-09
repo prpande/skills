@@ -18,13 +18,16 @@ parts and writes what it decided into the check report.
      routes that never read the flag, in the same hours. Write that evidence
      into the entry. Adding an exclusion changes `config.json`, so automatic
      steps stop until the user re-approves.
-   - **Verdict:** countable rows at 2+ sites, or above `hard.max_rate_pct`
-     (0.1%) of flag-path rows in the interval, give `hard`. Every counted
+   - **Verdict:** countable rows at 2+ sites give `hard`. So does a rate
+     above `hard.max_rate_pct` (0.1%) of flag-path rows, but only in an
+     interval with at least `hard.min_rows_for_rate` flag-path rows (default
+     1,000). Below that, one error is not a rate. Every counted
      code feeds that rule, 4xx included, so a 4xx code in the query can
      switch the flag off under the grant. List only 4xx codes the change
      could cause that never occur in ordinary traffic. Any count above
-     the gate's `threshold` (0 by default) gives a trip. No flag-path rows
-     in the interval (`n_source` empty or 0) gives `thin`, whatever `min_n` is.
+     the gate's `threshold` (0 by default) gives a trip, at any volume. With
+     no such count, fewer flag-path rows than `min_n`, or none at all
+     (`n_source` empty or 0), give `short`.
      Errors at 2+ sites give `hard` even when the `n_source` query is
      unavailable or rejected; the total and rate are then reported as unknown.
      Likewise, once `hard` is established, an exclusion-count query that is
@@ -122,7 +125,9 @@ approves. Record every created id, then read each one back.
 
 ### Rule results
 
-- Below `min_n` on either side, the result is `thin`. It is not clean and not a trip.
+- Below `min_n` on either side, or with no rows, the result is `short`: too
+  few rows to judge this window, and nothing failed in it.
+- A `max_count` value above its threshold fails at any n.
 - `max_rate` is `value / n × per`; `per` defaults to 1000.
 - `min_share` and `max_share` compare `value / n` with `threshold`, or with
   `threshold_factor × step/100 × version_ceiling`.
@@ -134,7 +139,8 @@ approves. Record every created id, then read each one back.
 | `clean` | every gate passed with enough data, no cap hit | 0 |
 | `trip` | a gate failed; report "RULE TRIPPED"; the user decides | 1 |
 | `hard` | hard thresholds above; flag-off under the grant | 2 |
-| `thin` | too little data, a cap hit, or no gates; not clean, not a trip | 3 |
+| `thin` | a cap hit, New Relic unavailable, a wrong-host result it cannot judge, or no gates; not clean, not a trip | 3 |
+| `short` | nothing failed, and at least one gate had fewer rows than `min_n`; the window counts as checked, and the step needs a clean pooled check | 4 |
 
 A gate whose query is rejected, or that lacks a required key such as `source`,
 exits 64 with no verdict, unless another gate already gave `hard`. Then the
@@ -145,8 +151,20 @@ The session can disagree with a script verdict only by recording a
 `--session-verdict` with a `--reason`. A script `trip` or `hard` opens a trip
 whatever the session verdict says, so the next step still needs the user's
 go. To stop a cause tripping again, add an exclusion to the config, which
-needs re-approval. The session never records `clean` over `thin`, and
-`rollout_state.py` refuses it.
+needs re-approval. The session never records `clean` over `thin` or
+`short`, and `rollout_state.py` refuses it.
+
+## Pooled check
+
+A low-volume step has `short` windows. Before an automatic step after one,
+`policy.py` needs a clean pooled check: `nr_gate.py` over the whole step,
+from the flip (from approval, for an adopted step) to the last window's
+end, recorded with `rollout_state.py record-pooled`. The newest pooled
+check that starts in that range decides, and it must end at or after the
+last full window. A pooled `short` means the step still lacks rows, so it
+waits for the user's go. A pooled `trip` or `hard` opens a trip. A pooled
+`hard` never runs a flag-off under the grant; only a window's own check
+does.
 
 ## NRQL rules `nr_gate.py` enforces
 

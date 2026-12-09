@@ -3,7 +3,8 @@
 Usage: rollout_state.py <sub> --folder <dir> [options]
   init | approve --quote | calibrate --quote --check-end <ms>
   windows --now <ms> (also prints next_step_window: start ms and local cron fields) | record-check --start --end --verdict --report [--session-verdict --reason]
-  record-uncovered --start --end --why | adopt-baseline --version --new --at [--quote]
+  record-pooled --start --end --verdict --report | record-uncovered --start --end --why
+  adopt-baseline --version --new --at [--quote]
   open-trip --kind --summary | resolve-trip --id --resolution
   lease claim|refresh|release --owner-name --owner-id --now [--go-quote]
   finish --quote
@@ -21,7 +22,7 @@ import sys
 import nr_gate
 import rm_common
 
-VERDICTS = ("clean", "trip", "hard", "thin")
+VERDICTS = ("clean", "trip", "hard", "thin", "short")
 SETTLE_MS = 5 * 60_000
 LATE_FIRE_MS = 30 * 60_000
 
@@ -223,8 +224,8 @@ def cmd_record_check(paths, state, args, now, env):
             raise rm_common.UsageError(f"verdict {verdict!r} is not one of {VERDICTS}")
     if args.session_verdict and not (args.reason or "").strip():
         raise Refused("a session verdict needs --reason")
-    if args.verdict == "thin" and args.session_verdict == "clean":
-        raise Refused("a thin result is never clean")
+    if args.verdict in ("thin", "short") and args.session_verdict == "clean":
+        raise Refused(f"a {args.verdict} result is never clean")
     check = {"start": args.start, "end": args.end, "verdict": args.verdict,
              "session_verdict": args.session_verdict, "reason": args.reason, "report": args.report}
     state["checks"].append(check)
@@ -236,6 +237,22 @@ def cmd_record_check(paths, state, args, now, env):
             summary += f" (session verdict {args.session_verdict}: {args.reason})"
         _open_trip(state, now, kind, summary)
     return {"recorded": check, "open_trips": open_trips(state)}
+
+
+def cmd_record_pooled(paths, state, args, now, env):
+    _need_span(args, now)
+    if args.verdict not in VERDICTS:
+        raise rm_common.UsageError(f"verdict {args.verdict!r} is not one of {VERDICTS}")
+    flip = flip_time(state)
+    if flip is None or args.start < flip:
+        raise Refused("a pooled check starts at or after the current step's flip")
+    record = {"start": args.start, "end": args.end, "verdict": args.verdict, "report": args.report,
+              "recorded_at": now}
+    state.setdefault("pooled", []).append(record)
+    if args.verdict in ("trip", "hard"):
+        _open_trip(state, now, args.verdict,
+                   f"pooled check {rm_common.iso_z(args.start)} to {rm_common.iso_z(args.end)}: {args.verdict}")
+    return {"recorded": record, "open_trips": open_trips(state)}
 
 
 def cmd_record_uncovered(paths, state, args, now, env):
@@ -596,6 +613,8 @@ def config_problems(config, *, allow_placeholders=False):
     for key in ("min_sites", "max_rate_pct", "wrong_host_share"):
         if hard is not None:
             out.number(hard, key, f"hard.{key}", required=True, minimum=0)
+    if hard is not None:
+        out.number(hard, "min_rows_for_rate", "hard.min_rows_for_rate", minimum=0)
     for i, entry in enumerate(out.listing(config, "exclusions", "exclusions") or []):
         for key in ("where", "reason"):
             if not isinstance(entry, dict) or not _is_text(entry.get(key)):
@@ -643,6 +662,8 @@ def _parser():
     add("windows", ("--now", int, True))
     add("record-check", ("--start", int, True), ("--end", int, True), ("--verdict", str, True),
         ("--report", str, True), ("--session-verdict", str, False), ("--reason", str, False))
+    add("record-pooled", ("--start", int, True), ("--end", int, True), ("--verdict", str, True),
+        ("--report", str, True))
     add("record-uncovered", ("--start", int, True), ("--end", int, True), ("--why", str, True))
     add("adopt-baseline", ("--version", int, True), ("--new", int, True), ("--at", int, True),
         ("--quote", str, False))
@@ -658,7 +679,8 @@ def _parser():
 
 
 COMMANDS = {"approve": cmd_approve, "calibrate": cmd_calibrate, "windows": cmd_windows,
-            "record-check": cmd_record_check, "record-uncovered": cmd_record_uncovered,
+            "record-check": cmd_record_check, "record-pooled": cmd_record_pooled,
+            "record-uncovered": cmd_record_uncovered,
             "adopt-baseline": cmd_adopt_baseline, "open-trip": cmd_open_trip,
             "resolve-trip": cmd_resolve_trip, "lease": cmd_lease, "finish": cmd_finish}
 

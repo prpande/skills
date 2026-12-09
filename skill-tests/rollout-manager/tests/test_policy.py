@@ -90,6 +90,8 @@ class PolicyTests(unittest.TestCase):
                                  NOW, 7),
             "last_check_fresh": (lambda: self.make(state_change=stale), NOW, 7),
             "in_step_window": (lambda: self.make(state_change=checked_through_now_plus_2h), NOW + 2 * H, 7),
+            "pooled_evidence": (lambda: self.make(state_change=lambda s: s["checks"][3].update(verdict="short")),
+                                NOW, 7),
         }
         self.assertEqual(sorted(cases), sorted(policy.CONDITIONS))
         for name, (build, now, version) in cases.items():
@@ -146,6 +148,55 @@ class PolicyTests(unittest.TestCase):
         decision = policy.decide(self.make(state_change=mostly_thin), now_ms=NOW, live_version=7)
         self.assertFalse(decision["allowed"])
         self.assertEqual(self.failing(decision), ["coverage_complete"])
+
+    def all_short(self, pooled=None):
+        def change(state):
+            for check in state["checks"]:
+                check["verdict"] = "short"
+            if pooled is not None:
+                state["pooled"] = pooled(state)
+        return change
+
+    def pooled_record(self, verdict="clean", start=FLIP, end=None):
+        return lambda state: [{"start": start, "end": end or state["last_end"], "verdict": verdict,
+                               "report": "pooled.md", "recorded_at": NOW}]
+
+    def test_short_windows_count_as_coverage_but_need_a_clean_pooled_check(self):
+        decision = policy.decide(self.make(state_change=self.all_short()), now_ms=NOW, live_version=7)
+        self.assertEqual(self.failing(decision), ["pooled_evidence"])
+        detail = {c["name"]: c["detail"] for c in decision["conditions"]}["pooled_evidence"]
+        self.assertIn("no pooled check", detail)
+
+    def test_clean_pooled_check_over_the_step_allows(self):
+        decision = policy.decide(self.make(state_change=self.all_short(self.pooled_record())),
+                                 now_ms=NOW, live_version=7)
+        self.assertTrue(decision["allowed"], decision)
+
+    def test_pooled_check_that_is_short_stale_or_from_another_step_does_not_count(self):
+        cases = {"short": self.pooled_record(verdict="short"),
+                 "trip": self.pooled_record(verdict="trip"),
+                 "stale": self.pooled_record(end=FLIP + 66 * H),
+                 "before the flip": self.pooled_record(start=FLIP - H),
+                 "starts late": self.pooled_record(start=FLIP + H)}
+        for name, pooled in cases.items():
+            with self.subTest(case=name):
+                decision = policy.decide(self.make(state_change=self.all_short(pooled)), now_ms=NOW,
+                                         live_version=7)
+                self.assertEqual(self.failing(decision), ["pooled_evidence"])
+
+    def test_newest_pooled_check_decides(self):
+        def two(state):
+            return [{"start": FLIP, "end": state["last_end"], "verdict": "clean", "report": "a.md",
+                     "recorded_at": NOW - H},
+                    {"start": FLIP, "end": state["last_end"], "verdict": "trip", "report": "b.md",
+                     "recorded_at": NOW}]
+        decision = policy.decide(self.make(state_change=self.all_short(two)), now_ms=NOW, live_version=7)
+        self.assertEqual(self.failing(decision), ["pooled_evidence"])
+
+    def test_pooled_check_not_needed_when_every_window_had_min_n(self):
+        decision = policy.decide(self.make(), now_ms=NOW, live_version=7)
+        detail = {c["name"]: c["detail"] for c in decision["conditions"]}["pooled_evidence"]
+        self.assertEqual(detail, "every check since the flip had min_n")
 
     def test_recheck_of_a_window_supersedes_the_earlier_record(self):
         def recheck_thin(state):

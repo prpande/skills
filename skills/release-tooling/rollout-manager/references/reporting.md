@@ -7,6 +7,7 @@ colons, which Windows filenames refuse.
 
 The first line is exactly one of:
 - `clean`
+- `short`
 - `thin`
 - `RULE TRIPPED`
 - `HARD FAILURE`
@@ -21,6 +22,9 @@ Then:
 - for latency gates, the per-interval value beside the cumulative value since
   the flip, both with their n;
 - the queries exactly as `nr_gate.py` printed them.
+
+A pooled check's report, `checks/pooled-<end epoch ms>.md`, has the same
+shape over the span from the flip.
 
 ## In the session
 

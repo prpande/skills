@@ -48,7 +48,7 @@ value. Times are epoch milliseconds, UTC. Weights are thousandths, so 1% =
 | `newrelic.accounts` | `{"<name>": "<account id>"}`; gates name an account |
 | `newrelic.retention_days` | windows older than this cannot be checked (default 8); `approve` refuses unless it covers the slowest cadence plus the largest baseline `offset_hours`, 5 minutes of settle time and 30 minutes of late cron fire |
 | `gates` | the core gate and extras (see `gates.md`) |
-| `hard` | `{"min_sites": 2, "max_rate_pct": 0.1, "wrong_host_share": 0.5}` |
+| `hard` | `{"min_sites": 2, "max_rate_pct": 0.1, "min_rows_for_rate": 1000, "wrong_host_share": 0.5}`; the rate counts toward `hard` only in a window with at least `min_rows_for_rate` flag-path rows |
 | `exclusions` | `[{"where": "<NRQL condition>", "reason", "evidence"}]`: 500s that don't count |
 | `flag_off_grant` | `true` unless the user struck it at approval |
 | `rollback_lag_measured` | app flags: whether a flag-off's time to reach devices has been measured |
@@ -70,9 +70,10 @@ traffic never sends.
 | `flag_version`, `flag_weights` | `ld_step.py`, `adopt-baseline` | the last version the skill wrote or verified, and its moving-part weights |
 | `steps[]` | same | `{from, to, version, at, how, quote}`; `how` is `init`, `auto`, `go`, `off` or `adopted` |
 | `checks[]` | `record-check` | `{start, end, verdict, session_verdict, reason, report}` |
+| `pooled[]` | `record-pooled` | `{start, end, verdict, report, recorded_at}`: checks over a whole step, needed after `short` windows |
 | `uncovered[]` | `windows`, `record-uncovered` | `{start, end, why}` |
 | `last_end` | same | end of the last window checked or written off |
-| `trips[]` | `record-check`, `open-trip` | `{id, opened_at, kind, summary, resolved_at, resolution}` |
+| `trips[]` | `record-check`, `record-pooled`, `open-trip` | `{id, opened_at, kind, summary, resolved_at, resolution}` |
 | `lease` | `lease` | `{owner_name, owner_id, heartbeat_at}` |
 | `done` | `finish` | the rollout is over |
 
@@ -89,6 +90,7 @@ All take `--folder <dir>`.
 | `calibrate --quote ... --check-end <ms>` | accept the calibration check; it must start after approval |
 | `windows --now <ms>` | due windows from `last_end` as `[start, end, step]`, closed at every flip; records windows past retention as uncovered |
 | `record-check --start --end --verdict --report [--session-verdict --reason]` | record a check; the span must fit one cadence window and not cross a flip, so record one check per due window; a script trip or hard opens a trip, whatever the session verdict |
+| `record-pooled --start --end --verdict --report` | record a pooled check over the step; it starts at or after the current flip and may span many windows; a trip or hard opens a trip |
 | `record-uncovered --start --end --why` | a window that could not be checked |
 | `adopt-baseline --version --new <thousandths> --at <ms> [--quote]` | take over a live flag's state |
 | `open-trip --kind --summary` / `resolve-trip --id --resolution` | trips outside checks (e.g. an outside flag change) |
