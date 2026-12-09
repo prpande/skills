@@ -63,7 +63,7 @@
       "account": "main",
       "source": {
         "kind": "facet",
-        "query": "SELECT filter(count(*), WHERE httpResponseCode = '503' OR error.class LIKE '%Http%') AS value, count(*) AS n FROM Span WHERE newPath IS TRUE FACET peer.hostname LIMIT 50 SINCE {since} UNTIL {until}"
+        "query": "SELECT filter(count(*), WHERE http.statusCode >= 500 OR http.statusCode IS NULL) AS value, count(*) AS n FROM Span WHERE appName = 'orders-api' AND category = 'http' AND server.address IN ('downstream-a.internal', 'downstream-b.internal') FACET server.address LIMIT 50 SINCE {since} UNTIL {until}"
       }
     },
     {
@@ -98,6 +98,18 @@
       "source": {
         "kind": "aggregate",
         "query": "SELECT filter(count(*), WHERE newPath IS TRUE) AS value, count(*) AS n FROM Transaction WHERE appName = 'orders-api' SINCE {since} UNTIL {until}"
+      }
+    },
+    {
+      "name": "new-path-site-share",
+      "role": "cohort",
+      "rule": "max_share",
+      "threshold_factor": 1.5,
+      "min_n": 20,
+      "account": "main",
+      "source": {
+        "kind": "aggregate",
+        "query": "SELECT filter(uniqueCount(siteId), WHERE newPath IS TRUE) AS value, uniqueCount(siteId) AS n FROM Transaction WHERE appName = 'orders-api' SINCE {since} UNTIL {until}"
       }
     }
   ],

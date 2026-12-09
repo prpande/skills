@@ -331,6 +331,51 @@ class HardTests(unittest.TestCase):
         result, _ = evaluate(gate, lambda q, s, u: [{"facet": "h1", "value": 1, "n": 100}])
         self.assertEqual(result["result"], "pass")
 
+    WRONG_HOST_GATE = {"name": "host", "role": "wrong_host", "min_n": 20, "account": "main",
+                       "source": {"kind": "facet",
+                                  "query": "SELECT filter(count(*), WHERE bad) AS value, count(*) AS n FROM T "
+                                           "FACET host LIMIT 50 SINCE {since} UNTIL {until}"}}
+
+    def test_wrong_host_pass_reports_every_host_and_the_worst_share(self):
+        rows = [{"facet": "host-a", "value": 1, "n": 43717}, {"facet": "host-b", "value": 0, "n": 28183}]
+        result, _ = evaluate(self.WRONG_HOST_GATE, lambda q, s, u: rows)
+        self.assertEqual(result["result"], "pass")
+        self.assertEqual(result["value"], round(1 / 43717, 6))
+        self.assertEqual(result["n"], 43717)
+        self.assertEqual(result["hosts"], [{"host": "host-a", "bad": 1, "n": 43717},
+                                           {"host": "host-b", "bad": 0, "n": 28183}])
+        self.assertIn("host-a", result["detail"])
+        self.assertIn("1 of 43717", result["detail"])
+        self.assertIn("threshold", result["detail"])
+
+    def test_wrong_host_thin_reports_hosts_and_keeps_reason(self):
+        rows = [{"facet": "host-a", "value": 6, "n": 10}]
+        result, _ = evaluate(self.WRONG_HOST_GATE, lambda q, s, u: rows)
+        self.assertEqual(result["result"], "thin")
+        self.assertEqual(result["value"], 0.6)
+        self.assertEqual(result["n"], 10)
+        self.assertEqual(result["hosts"], [{"host": "host-a", "bad": 6, "n": 10}])
+        self.assertIn("host-a", result["detail"])
+        self.assertIn("below min_n", result["detail"])
+
+    def test_wrong_host_fail_reports_hosts_and_names_the_worst(self):
+        rows = [{"facet": "host-a", "value": 12, "n": 20}, {"facet": "host-b", "value": 0, "n": 50}]
+        result, _ = evaluate(self.WRONG_HOST_GATE, lambda q, s, u: rows)
+        self.assertEqual(result["result"], "fail")
+        self.assertTrue(result["hard"])
+        self.assertEqual(result["value"], 0.6)
+        self.assertEqual(result["n"], 20)
+        self.assertEqual(len(result["hosts"]), 2)
+        self.assertIn("host-a", result["detail"])
+        self.assertIn("12 of 20", result["detail"])
+
+    def test_wrong_host_empty_reports_no_hosts(self):
+        result, _ = evaluate(self.WRONG_HOST_GATE, lambda q, s, u: [])
+        self.assertEqual(result["hosts"], [])
+        self.assertIsNone(result["value"])
+        self.assertIsNone(result["n"])
+        self.assertTrue(result["detail"])
+
     def test_wrong_host_capped_or_empty_is_thin_and_missing_n_is_usage_error(self):
         gate = {"name": "host", "role": "wrong_host", "min_n": 20, "account": "main",
                 "source": {"kind": "facet",

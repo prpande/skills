@@ -35,6 +35,10 @@ parts and writes what it decided into the check report.
    gives `hard`. A wrong host fails everything. With no failing host in
    view, an empty result or a facet at its `LIMIT` is `thin`, because a bad
    host may sit past the limit. Rows without `value` and `n` exit 64.
+   - **Query all of the service's traffic to the host, not flag-path spans.**
+     Custom transaction attributes such as the flag-path marker are not on
+     Span events, and spans are sampled, so a Span query filtered to the
+     flag path is always empty and the gate stays `thin`.
 3. **Latency against a like-for-like baseline** (`role: latency`,
    `max_ratio_vs_baseline`).
    - **What is compared:** flag-path p95 in the window against the same
@@ -66,6 +70,12 @@ step. Leaks are flag-off sites reaching the new path, or flag-on sites
 reaching the old path. Leaks stay under a plan threshold, 3% by default,
 using `max_share` with an absolute `threshold`. Cached flag values cause a
 little leakage.
+
+`references/config.example.json` ships `new-path-site-share`: distinct
+sites on the new path over all distinct sites, scored by `max_share` with
+`threshold_factor` 1.5, so the share may not exceed 1.5 times the step. At
+high steps that cap passes everything; the leak check above needs an
+absolute `threshold` and a source that counts the leaking sites.
 
 ## Extras (per change, written at plan time)
 

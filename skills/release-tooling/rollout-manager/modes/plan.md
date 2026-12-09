@@ -12,8 +12,10 @@ before it ramps. It is not the size of the PR.
 ## 1. Create the folder and read the flag live
 
 1. Pick the rollout folder (`references/rollout-folder.md`) and create it.
-2. Write `config.json` with the `flag` section first, then run:
+2. Write `config.json` with `schema_version` and the `flag` section first, then check it and read the flag.
+   Stop on any problem, fix it and rerun:
    ```
+   python "<skill>/scripts/rollout_state.py" validate-config --folder "<folder>" --only schema_version,flag
    python "<skill>/scripts/ld_state.py" --config "<folder>/config.json"
    ```
 3. If the moving part or any rule serves the new path to anyone outside
@@ -67,6 +69,11 @@ write path with too little volume for rates gets the write-path gate in
 - **Test environment:** ask which environment step 0 is rehearsed on, and
   put its key in `flag.test_environments`. `ld_step.py` refuses any
   `--environment` not listed there.
+- **Validate the whole config first:**
+  `rollout_state.py validate-config --folder <folder>`. Exit 64 lists
+  every problem (missing keys, placeholder values, malformed gates, a gate
+  account that `newrelic.accounts` does not define). Fix them all before
+  running any gate.
 - **Run every gate query once now,** over yesterday, to check that it parses
   and returns the shape its source kind expects. A gate that has never run
   is not a gate.

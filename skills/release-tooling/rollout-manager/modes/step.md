@@ -50,14 +50,22 @@ it exits 1.
      until the user decides. The snapshot in `ld-snapshots/` shows the flag
      as it was before.
 4. Run `ld_served.py --config <f>/config.json`.
-   - **0:** served values are as expected.
+   - **0:** served values are as expected. If `sample.detects_zero` is
+     false, the sample was too small to tell a step that serves nobody
+     from a correct one: report the served share as unconfirmed, and at the
+     next tick confirm that the flag-path query returned rows before
+     calling the step served.
    - **1:** at 0%, this includes a sampled context that individual or context
      targeting still serves the new path and that is not a listed internal
      context (contexts served by another unchanged rule are not counted). Report which contexts got what, open a trip with
      `--kind served-mismatch` and push a notification.
-   - **64 or 66:** the served check did not run (bad usage, `ldcli` or the
-     evaluate call failed, or an evaluation returned an error or a non-Boolean value). Report that the served values are unchecked,
-     push a notification and open a trip with `--kind served-mismatch`.
+   - **64 or 66:** the served check did not finish: bad usage, `ldcli` or
+     the evaluate call failed, an evaluation returned an error or a
+     non-Boolean value, or LaunchDarkly kept rate limiting it. After rate
+     limiting the JSON still lists what was evaluated, with
+     `"complete": false` and `incomplete_reason`; a partial result is
+     never a pass. Report that the served values are unchecked, push a
+     notification and open a trip with `--kind served-mismatch`.
 5. Report one line: flag, from → to, version, time Z, "verified" (add
    "served values unchecked" or the mismatch when step 4 did not exit 0).
    Push a notification.

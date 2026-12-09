@@ -94,9 +94,9 @@ Quote it into the step record.
 |---|---|---|---|---|---|---|
 | `ld_state.py` | ok | — | — | — | config error | ldcli failed |
 | `ld_step.py` | verified | refused, nothing written | **flag may have changed (assert failed, not saved, or unknown): report now** | — | usage | ldcli failed |
-| `ld_served.py` | as expected | not as expected | — | — | config error | CLI failed |
+| `ld_served.py` | as expected | not as expected | — | — | config error | CLI failed, or rate limited past the retries (JSON still printed, `"complete": false`) |
 | `nr_gate.py` | clean | trip | hard | thin | config error | newrelic failed |
-| `rollout_state.py` | ok | refused, or state locked by another process | — | — | usage | — |
+| `rollout_state.py` | ok | refused, or state locked by another process | — | — | usage, or `validate-config` found problems | — |
 | `policy.py` | step allowed | no automatic step (`tick.md` step 4 says what next) | — | — | config error | — |
 | `watchdog.py check` | nothing new | alerted | — | — | `--registry` not a folder | — |
 

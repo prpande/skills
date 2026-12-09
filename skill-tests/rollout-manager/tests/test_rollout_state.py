@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 import fakes
+import nr_gate
 import rm_common
 import rollout_state
 
@@ -433,6 +434,180 @@ class FinishAndAtomicTests(Base):
             code, _ = self.run_cmd("approve", "--quote", "go")
         self.assertEqual(code, 1)
         self.assertFalse((self.home / "active.json").exists())
+
+EXAMPLE = pathlib.Path(__file__).resolve().parents[3] / (
+    "skills/release-tooling/rollout-manager/references/config.example.json")
+
+
+class ValidateConfigTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.config = rm_common.read_json(EXAMPLE)
+
+    def validate(self, *flags, mutate=None):
+        if mutate:
+            mutate(self.config)
+        rm_common.write_json_atomic(self.folder / "config.json", self.config)
+        return self.run_cmd("validate-config", *flags)
+
+    def paths(self, *flags, mutate=None):
+        code, problems = self.validate(*flags, mutate=mutate)
+        self.assertEqual(code, 0 if not problems else 64, problems)
+        return [p["path"] for p in problems]
+
+    def fill_placeholders(self, config):
+        config["flag"]["project"] = "orders"
+        config["newrelic"]["accounts"] = {"main": "1234567"}
+
+    def test_example_passes_when_placeholders_are_allowed(self):
+        code, problems = self.validate("--allow-placeholders")
+        self.assertEqual((code, problems), (0, []))
+
+    def test_example_placeholders_are_reported_by_default(self):
+        self.assertEqual(sorted(self.paths()), ["flag.project", "newrelic.accounts.main"])
+
+    def test_filled_example_passes_without_the_flag(self):
+        self.assertEqual(self.paths(mutate=self.fill_placeholders), [])
+
+    def test_angle_bracket_and_replace_markers_are_placeholders(self):
+        def mutate(config):
+            self.fill_placeholders(config)
+            config["flag"]["key"] = "<flag-key>"
+            config["contexts"]["internal"][0]["key"] = "REPLACE_ME"
+        self.assertEqual(sorted(self.paths(mutate=mutate)), ["contexts.internal[0].key", "flag.key"])
+
+    def test_needs_no_state_file(self):
+        self.assertFalse((self.folder / "state.json").exists())
+        self.assertEqual(self.validate("--allow-placeholders")[0], 0)
+        self.assertFalse((self.folder / "state.json").exists())
+
+    def test_missing_or_broken_file_is_a_problem(self):
+        (self.folder / "config.json").unlink()
+        code, problems = self.run_cmd("validate-config")
+        self.assertEqual((code, [p["path"] for p in problems]), (64, ["config.json"]))
+        (self.folder / "config.json").write_text("{nope", encoding="utf-8")
+        code, problems = self.run_cmd("validate-config")
+        self.assertEqual((code, [p["path"] for p in problems]), (64, ["config.json"]))
+
+    def test_schema_version_is_checked(self):
+        for value in (None, 2, "1"):
+            self.config["schema_version"] = value
+            self.assertEqual(self.paths("--allow-placeholders"), ["schema_version"], value)
+        del self.config["schema_version"]
+        self.assertEqual(self.paths("--allow-placeholders"), ["schema_version"])
+
+    def test_each_missing_section_is_reported(self):
+        for key in ("flag", "ladder", "cadence", "contexts", "newrelic", "gates", "hard"):
+            config = rm_common.read_json(EXAMPLE)
+            del config[key]
+            rm_common.write_json_atomic(self.folder / "config.json", config)
+            code, problems = self.run_cmd("validate-config", "--allow-placeholders")
+            self.assertEqual(code, 64, key)
+            self.assertIn(key, [p["path"] for p in problems], key)
+
+    def test_section_problems(self):
+        cases = {
+            "flag.key": lambda c: c["flag"].pop("key"),
+            "flag.kind": lambda c: c["flag"].update(kind="web"),
+            "flag.moving_part": lambda c: c["flag"].update(moving_part="rule"),
+            "flag.context_kind": lambda c: c["flag"].update(context_kind=""),
+            "flag.version_ceiling": lambda c: c["flag"].update(version_ceiling=1.5),
+            "flag.test_environments": lambda c: c["flag"].update(test_environments="test"),
+            "ladder.steps": lambda c: c["ladder"].update(steps=[10, 1, 100]),
+            "ladder.dwell_hours.10": lambda c: c["ladder"]["dwell_hours"].update({"10": 0}),
+            "ladder.auto_ceiling": lambda c: c["ladder"].update(auto_ceiling="50"),
+            "ladder.step_window_utc": lambda c: c["ladder"].update(step_window_utc="5-6"),
+            "ladder.step_days": lambda c: c["ladder"].update(step_days=["Monday"]),
+            "cadence": lambda c: c.update(cadence=[{"max_pct": 25, "hours": 2}]),
+            "cadence[0].hours": lambda c: c["cadence"][0].update(hours=0),
+            "contexts.internal[0].key": lambda c: c["contexts"]["internal"][0].pop("key"),
+            "contexts.internal_targets": lambda c: c["contexts"].update(internal_targets="a"),
+            "contexts.sample": lambda c: c["contexts"].update(sample={}),
+            "contexts.sample.key_field": lambda c: c["contexts"]["sample"].pop("key_field"),
+            "contexts.sample.account": lambda c: c["contexts"]["sample"].update(account="nope"),
+            "contexts.sample.nrql": lambda c: c["contexts"]["sample"].update(nrql="SELECT 1 FROM Transaction"),
+            "newrelic.accounts": lambda c: c["newrelic"].update(accounts={}),
+            "newrelic.accounts.main": lambda c: c["newrelic"]["accounts"].update(main="acct"),
+            "newrelic.retention_days": lambda c: c["newrelic"].update(retention_days=0),
+            "hard.wrong_host_share": lambda c: c["hard"].pop("wrong_host_share"),
+            "hard.max_rate_pct": lambda c: c["hard"].update(max_rate_pct="0.1"),
+            "exclusions[0].where": lambda c: c.update(exclusions=[{"reason": "r"}]),
+            "flag_off_grant": lambda c: c.update(flag_off_grant="yes"),
+            "hold_at_100_days": lambda c: c.update(hold_at_100_days=-1),
+        }
+        for path, mutate in cases.items():
+            with self.subTest(path):
+                self.config = rm_common.read_json(EXAMPLE)
+                self.assertIn(path, self.paths("--allow-placeholders", mutate=mutate))
+
+    def gate(self, name):
+        return next(g for g in self.config["gates"] if g["name"] == name)
+
+    def test_gate_problems(self):
+        cases = {
+            "gates[0].name": lambda c: c["gates"][0].pop("name"),
+            "gates[0].role": lambda c: c["gates"][0].update(role="oops"),
+            "gates[0].account": lambda c: c["gates"][0].update(account="nope"),
+            "gates[0].min_n": lambda c: c["gates"][0].update(min_n=-1),
+            "gates[0].source": lambda c: c["gates"][0].pop("source"),
+            "gates[0].n_source": lambda c: c["gates"][0].pop("n_source"),
+            "gates[0].source.kind": lambda c: c["gates"][0]["source"].update(kind="stream"),
+            "gates[0].source.query": lambda c: c["gates"][0]["source"].update(
+                query="SELECT count(*) AS value FROM Transaction FACET siteId"),
+            "gates[0].source.query.placeholder": lambda c: c["gates"][0]["source"].update(
+                query="SELECT count(*) FROM Transaction {since_ms} SINCE {since} UNTIL {until}"),
+            "gates[0].source.query.exclusions": lambda c: (c.update(exclusions=[{"where": "a = 1", "reason": "r",
+                                                                                "evidence": "e"}]),
+                c["gates"][0]["source"].update(
+                    query="SELECT count(*) AS value FROM Transaction FACET siteId LIMIT MAX SINCE {since} UNTIL {until}")),
+            "gates[1].source.query.sites": lambda c: c["gates"][1]["source"].update(
+                query="SELECT count(*) AS value, count(*) AS n FROM Span WHERE a IN ({sites}) FACET h "
+                      "SINCE {since} UNTIL {until}"),
+            "gates[2].rule": lambda c: c["gates"][2].pop("rule"),
+            "gates[2].threshold": lambda c: c["gates"][2].pop("threshold"),
+            "gates[2].baseline": lambda c: c["gates"][2].pop("baseline"),
+            "gates[2].source.value_field": lambda c: c["gates"][2]["source"].pop("value_field"),
+            "gates[2].source.stat": lambda c: c["gates"][2]["source"].update(stat="p9x"),
+            "gates[2].source.sites_field": lambda c: c["gates"][2]["source"].pop("sites_field"),
+            "gates[2].source.query.limit": lambda c: c["gates"][2]["source"].update(
+                query="SELECT duration, siteId FROM Transaction SINCE {since} UNTIL {until}"),
+            "gates[3].threshold_factor": lambda c: c["gates"][3].pop("threshold_factor"),
+        }
+        for path, mutate in cases.items():
+            with self.subTest(path):
+                self.config = rm_common.read_json(EXAMPLE)
+                self.assertIn(path, self.paths("--allow-placeholders", mutate=mutate))
+
+    def test_wrong_host_query_must_alias_value_and_n(self):
+        def mutate(config):
+            config["gates"][1]["source"]["query"] = (
+                "SELECT count(*) AS value FROM Span FACET server.address SINCE {since} UNTIL {until}")
+        self.assertIn("gates[1].source.query.alias", self.paths("--allow-placeholders", mutate=mutate))
+
+    def test_control_rule_needs_a_control_source(self):
+        def mutate(config):
+            config["gates"][2]["rule"] = "max_ratio_vs_control"
+        self.assertIn("gates[2].control", self.paths("--allow-placeholders", mutate=mutate))
+
+    def test_example_ships_a_cohort_gate_nr_gate_can_run(self):
+        gate = next(g for g in self.config["gates"] if g["role"] == "cohort")
+        self.assertEqual(gate["rule"], "max_share")
+        self.assertIn("max_share", nr_gate.RULES)
+
+    def test_only_limits_the_report_to_named_sections(self):
+        self.config = {"schema_version": 1, "flag": self.config["flag"]}
+        self.config["flag"]["project"] = "orders"
+        self.assertEqual(self.validate("--only", "schema_version,flag")[0], 0)
+        code, problems = self.validate()
+        self.assertEqual(code, 64)
+        self.assertIn("ladder", [p["path"] for p in problems])
+        self.config["flag"].pop("key")
+        code, problems = self.validate("--only", "schema_version,flag")
+        self.assertEqual((code, [p["path"] for p in problems]), (64, ["flag.key"]))
+
+    def test_problems_are_json_objects_with_path_and_problem(self):
+        _, problems = self.validate(mutate=lambda c: c["flag"].pop("key"))
+        self.assertTrue(all(set(p) == {"path", "problem"} and p["problem"] for p in problems))
 
 
 if __name__ == "__main__":

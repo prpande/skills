@@ -103,14 +103,15 @@ class EvaluateTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
-    def run_main(self, cfg, ld, nr=None, extra=()):
+    def run_main(self, cfg, ld, nr=None, extra=(), sleeps=None):
+        sleeps = [] if sleeps is None else sleeps
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "config.json"
             path.write_text(json.dumps(cfg), encoding="utf-8")
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                 code = ld_served.main(["--config", str(path), *extra], run=fakes.routed(ld=ld, nr=nr),
-                                      which=lambda n: n, now=lambda: T)
+                                      which=lambda n: n, now=lambda: T, sleep=sleeps.append)
         return code, json.loads(out.getvalue()) if out.getvalue() else None
 
     def config(self, n=200):
@@ -201,6 +202,81 @@ class MainTests(unittest.TestCase):
         ld = fakes.FakeLd(fakes.flag_json(), evaluator=lambda c: (None, "FALLTHROUGH", ""))
         with self.assertRaises(rm_common.UsageError):
             ld_served.evaluate(fakes.example_config(), {"kind": "user", "key": "k"}, run=ld, ldcli="ldcli")
+
+    def test_one_percent_step_with_200_contexts_and_zero_hits_passes_but_says_it_cannot_tell(self):
+        flag = fakes.flag_json(fallthrough_pct=1, rules=[fakes.rule("r-and", variation=1)])
+        code, out = self.run_main(self.config(200), fakes.FakeLd(flag, evaluator=evaluator(0)))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["sample"]["hits"], 0)
+        self.assertTrue(out["sample"]["ok"])
+        self.assertFalse(out["sample"]["detects_zero"])
+
+    def test_calls_are_paced_by_the_configured_interval(self):
+        cfg = self.config(3)
+        cfg["contexts"]["min_call_interval_seconds"] = 0.5
+        sleeps = []
+        code, out = self.run_main(cfg, fakes.FakeLd(self.flag(), evaluator=evaluator(0)), sleeps=sleeps)
+        self.assertEqual(sleeps, [0.5] * 4)
+        self.assertTrue(out["complete"])
+
+    def test_default_pacing_is_one_call_per_second(self):
+        sleeps = []
+        self.run_main(self.config(2), fakes.FakeLd(self.flag(), evaluator=evaluator(0)), sleeps=sleeps)
+        self.assertEqual(sleeps, [1.0] * 3)
+
+    def test_rate_limited_call_is_retried_with_backoff(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+        ld.rate_limited_evaluations = {2, 3}
+        sleeps = []
+        cfg = self.config(2)
+        cfg["contexts"]["min_call_interval_seconds"] = 0
+        code, out = self.run_main(cfg, ld, sleeps=sleeps)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out["complete"])
+        self.assertEqual([s for s in sleeps if s], [2, 4])
+        self.assertEqual(len(out["excluded"]), 1)
+
+    def test_retry_after_in_the_output_is_honoured(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+        ld.rate_limited_evaluations = {1}
+        ld.rate_limit_body = '{"code":"rate_limited","message":"too many requests; Retry-After: 7"}'
+        sleeps = []
+        cfg = self.config(1)
+        cfg["contexts"]["min_call_interval_seconds"] = 0
+        code, out = self.run_main(cfg, ld, sleeps=sleeps)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([s for s in sleeps if s], [7])
+
+    def test_exhausted_retries_print_partial_result_and_exit_66(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+        ld.rate_limited_evaluations = set(range(4, 100))
+        sleeps = []
+        cfg = self.config(20)
+        cfg["contexts"]["min_call_interval_seconds"] = 0
+        code, out = self.run_main(cfg, ld, sleeps=sleeps)
+        self.assertEqual(code, 66)
+        self.assertFalse(out["complete"])
+        self.assertIn("rate", out["incomplete_reason"])
+        self.assertEqual(len(out["internal"]), 1)
+        self.assertEqual(len(out["excluded"]), 1)
+        self.assertEqual(out["sample"]["n"], 1)
+        self.assertFalse(out["ok"])
+        self.assertIsNone(out["sample"]["ok"])
+        self.assertLessEqual(sum(sleeps), ld_served.MAX_TOTAL_BACKOFF_SECONDS)
+
+    def test_internal_and_excluded_are_evaluated_before_the_sample(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+        self.run_main(self.config(3), ld)
+        keys = [json.loads(c[c.index("--data") + 1])["key"] for c in ld.calls if c[1] == "contexts"]
+        self.assertEqual(keys[:2], ["i-1", "x-1"])
+
+    def test_other_cli_errors_are_not_retried(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+        ld.fail = (1, "boom")
+        sleeps = []
+        code, out = self.run_main(self.config(2), ld, sleeps=sleeps)
+        self.assertEqual(code, 66)
+        self.assertEqual([s for s in sleeps if s], [])
 
     def test_sample_override_limits_contexts(self):
         ld = fakes.FakeLd(self.flag(), evaluator=evaluator(2))

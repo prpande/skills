@@ -6,8 +6,10 @@ Exit 0 as the plan expects, 1 not, 64 config or usage error, 66 a CLI unavailabl
 import argparse
 import json
 import math
+import re
 import subprocess
 import sys
+import time
 
 import ld_state
 import nr_gate
@@ -15,6 +17,16 @@ import rm_common
 
 SKIPPED_ATTRIBUTES = {"key", "kind"}
 ZERO_HIT_ODDS = 0.01
+DEFAULT_CALL_INTERVAL_SECONDS = 1.0
+BACKOFF_SECONDS = (2, 4, 8, 16)
+MAX_RETRY_AFTER_SECONDS = 30
+MAX_TOTAL_BACKOFF_SECONDS = 60
+RATE_LIMITED = re.compile(r"rate_limited|429|too many requests", re.IGNORECASE)
+RETRY_AFTER = re.compile(r"retry-after\W{0,3}(\d+)", re.IGNORECASE)
+
+
+class RateLimited(Exception):
+    pass
 
 
 def clause_attributes(norm):
@@ -55,11 +67,29 @@ def build_context(entry, config, needed):
     return context
 
 
-def evaluate(config, context, *, run=subprocess.run, ldcli="ldcli"):
+def _evaluate_instance(argv, run, sleep):
+    waited = 0
+    for attempt in range(len(BACKOFF_SECONDS) + 1):
+        try:
+            return rm_common.run_json(argv, run=run)
+        except rm_common.CliError as error:
+            text = f"{error} {error.stdout} {error.stderr}"
+            if not RATE_LIMITED.search(text):
+                raise
+            hinted = RETRY_AFTER.search(text)
+            wait = min(int(hinted.group(1)), MAX_RETRY_AFTER_SECONDS) if hinted else (
+                BACKOFF_SECONDS[attempt] if attempt < len(BACKOFF_SECONDS) else None)
+            if wait is None or waited + wait > MAX_TOTAL_BACKOFF_SECONDS or attempt == len(BACKOFF_SECONDS):
+                raise RateLimited(f"LaunchDarkly rate limited evaluate-instance after {attempt + 1} attempts") from None
+            sleep(wait)
+            waited += wait
+
+
+def evaluate(config, context, *, run=subprocess.run, ldcli="ldcli", sleep=time.sleep):
     flag = config["flag"]
-    doc = rm_common.run_json([ldcli, "contexts", "evaluate-instance", "--project", flag["project"],
+    doc = _evaluate_instance([ldcli, "contexts", "evaluate-instance", "--project", flag["project"],
                               "--environment", flag["environment"], "--data", json.dumps(context),
-                              "-o", "json"], run=run)
+                              "-o", "json"], run, sleep)
     item = next((i for i in doc.get("items", []) if i.get("key") == flag["key"]), None)
     if item is None:
         raise rm_common.UsageError(f"flag {flag['key']!r} missing from evaluate-instance results")
@@ -126,7 +156,7 @@ def _reaches_moving_part(served, moving_part):
     return served["reason_kind"] == "RULE_MATCH" and served["rule_id"] == moving_part["rule_id"]
 
 
-def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms):
+def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms, sleep=time.sleep):
     parser = argparse.ArgumentParser(description="Check served values against the plan.")
     parser.add_argument("--config", required=True)
     parser.add_argument("--sample", type=int)
@@ -140,20 +170,32 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms):
         needed = clause_attributes(norm) | segment_attributes(norm, config)
         new_value = flag_cfg["new_path_variation"]
 
-        def check(entries, want_new):
-            out = []
-            for entry in entries:
-                served = evaluate(config, build_context(entry, config, needed), run=run, ldcli=ldcli)
-                out.append({"key": entry["key"], **served, "ok": (served["value"] == new_value) == want_new})
-            return out
+        interval = config["contexts"].get("min_call_interval_seconds", DEFAULT_CALL_INTERVAL_SECONDS)
+        calls = 0
 
-        internal = check(config["contexts"].get("internal", []), True)
-        excluded = check(config["contexts"].get("excluded", []), False)
-        sampled = []
-        for entry in sample_entries(config, run=run, which=which, now_ms=now(), size=args.sample,
-                                     required=required_attributes(config, needed)):
-            served = evaluate(config, build_context(entry, config, needed), run=run, ldcli=ldcli)
-            sampled.append({"key": entry["key"], **served})
+        def paced_evaluate(entry):
+            nonlocal calls
+            if calls and interval:
+                sleep(interval)
+            calls += 1
+            return evaluate(config, build_context(entry, config, needed), run=run, ldcli=ldcli, sleep=sleep)
+
+        internal, excluded, sampled = [], [], []
+        incomplete = None
+
+        def check(entries, want_new, out):
+            for entry in entries:
+                served = paced_evaluate(entry)
+                out.append({"key": entry["key"], **served, "ok": (served["value"] == new_value) == want_new})
+
+        try:
+            check(config["contexts"].get("internal", []), True, internal)
+            check(config["contexts"].get("excluded", []), False, excluded)
+            for entry in sample_entries(config, run=run, which=which, now_ms=now(), size=args.sample,
+                                         required=required_attributes(config, needed)):
+                sampled.append({"key": entry["key"], **paced_evaluate(entry)})
+        except RateLimited as error:
+            incomplete = str(error)
     except rm_common.CliError as error:
         print(f"CLI failed: {error}", file=sys.stderr)
         return 66
@@ -167,12 +209,18 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms):
     strays = [s["key"] for s in sampled
               if pct <= 0 and s["value"] == new_value and s["key"] not in exempt_keys
               and s["reason_kind"] == "TARGET_MATCH"]
-    ok = all(c["ok"] for c in internal + excluded) and sample_ok and not strays
-    summary = {"pct": pct, "internal": internal, "excluded": excluded, "strays_on_new_path": strays,
+    ok = incomplete is None and all(c["ok"] for c in internal + excluded) and sample_ok and not strays
+    summary = {"complete": incomplete is None, "pct": pct, "internal": internal, "excluded": excluded, "strays_on_new_path": strays,
                "sample": {"n": len(sampled), "considered": len(considered), "hits": hits,
-                          "share": hits / len(considered) if considered else None, "ok": sample_ok,
+                          "share": hits / len(considered) if considered else None,
+                          "ok": sample_ok if incomplete is None else None,
                           "detects_zero": sees_zero_hits(len(considered), pct)},
                "ok": ok}
+    if incomplete:
+        summary["incomplete_reason"] = incomplete
+        rm_common.emit(summary, f"INCOMPLETE, not a pass: {incomplete}; {len(internal)} internal, "
+                                f"{len(excluded)} excluded, {len(sampled)} sampled contexts evaluated")
+        return 66
     note = "" if pct <= 0 or sees_zero_hits(len(considered), pct) else "; too few contexts to tell zero hits from a correct step"
     rm_common.emit(summary, f"{'as expected' if ok else 'NOT as expected'}: {hits}/{len(considered)} "
                             f"sampled contexts on the new path at {pct:g}%{note}"

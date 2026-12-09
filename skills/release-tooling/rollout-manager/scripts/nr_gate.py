@@ -232,13 +232,22 @@ def wrong_host_check(gate, since, until, *, config, query_fn):
         raise rm_common.UsageError(f"gate {gate['name']}: wrong_host source rows need value and n (AS value, AS n)")
     over = [r for r in rows if r["n"] and (r["value"] or 0) / r["n"] > share]
     hard_hosts = [r.get("facet") for r in over if r["n"] >= min_n]
+    hosts = [{"host": r.get("facet"), "bad": r["value"] or 0, "n": r["n"]} for r in rows]
+    worst = max((h for h in hosts if h["n"]), key=lambda h: (h["bad"] / h["n"], h["n"]), default=None)
+    if worst:
+        value, n = round(worst["bad"] / worst["n"], 6), worst["n"]
+        summary = (f"worst host {worst['host']}: {worst['bad']} of {worst['n']} ({value * 100:.3f}%) "
+                   f"vs threshold {share * 100:.3f}%")
+    else:
+        value, n, summary = None, None, "no host rows"
+    report = {"value": value, "threshold": share, "n": n, "hosts": hosts, "hard": False}
     if hard_hosts:
-        return _result(gate, "fail", threshold=share, detail=f"hosts failing: {hard_hosts}", hard=True)
+        return _result(gate, "fail", **{**report, "hard": True}, detail=f"{summary}; hosts failing: {hard_hosts}")
     if source["capped"] or not rows:
-        return _result(gate, "thin", threshold=share, detail="host query empty or hit its facet limit", hard=False)
+        return _result(gate, "thin", **report, detail=f"{summary}; host query empty or hit its facet limit")
     if over:
-        return _result(gate, "thin", threshold=share, detail="failing hosts below min_n", hard=False)
-    return _result(gate, "pass", threshold=share, hard=False)
+        return _result(gate, "thin", **report, detail=f"{summary}; failing hosts below min_n")
+    return _result(gate, "pass", **report, detail=summary)
 
 
 def evaluate(gate, since, until, *, step_pct, config, query_fn):

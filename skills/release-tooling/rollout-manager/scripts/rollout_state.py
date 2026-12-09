@@ -7,14 +7,18 @@ Usage: rollout_state.py <sub> --folder <dir> [options]
   open-trip --kind --summary | resolve-trip --id --resolution
   lease claim|refresh|release --owner-name --owner-id --now [--go-quote]
   finish --quote
+  validate-config [--allow-placeholders] [--only <top-level keys, comma separated>]: prints a JSON list of {path, problem}; needs no state.json
 Exit 0 ok, 1 refused, 64 config or usage error.
 """
 import argparse
 import datetime as dt
 import os
+import json
 import pathlib
+import re
 import sys
 
+import nr_gate
 import rm_common
 
 VERDICTS = ("clean", "trip", "hard", "thin")
@@ -308,6 +312,320 @@ def cmd_finish(paths, state, args, now, env):
     return {"done": True}
 
 
+GATE_ROLES = ("errors", "wrong_host", "latency", "volume", "cohort", "extra")
+SOURCE_KINDS = ("aggregate", "facet", "raw")
+QUERY_PLACEHOLDERS = ("since", "until", "sites", "exclusions")
+PLACEHOLDER_VALUE = re.compile(r"<[^<>\s][^<>]*>|\b(?:REPLACE\w*|TODO|CHANGEME)\b|^example-|^0{5,}$")
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_text(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+class _Problems:
+    def __init__(self):
+        self.items = []
+
+    def add(self, path, text):
+        self.items.append({"path": path, "problem": text})
+
+    def text(self, container, key, path):
+        if not _is_text(container.get(key)):
+            self.add(path, "needs a non-empty string")
+
+    def number(self, container, key, path, *, required=False, minimum=None, above=None):
+        if key not in container:
+            if required:
+                self.add(path, "is required")
+            return
+        value = container[key]
+        if not _is_number(value):
+            self.add(path, f"must be a number, got {value!r}")
+        elif (minimum is not None and value < minimum) or (above is not None and value <= above):
+            self.add(path, f"is out of range: {value!r}")
+
+    def listing(self, container, key, path, *, required=False):
+        if key not in container:
+            if required:
+                self.add(path, "is required")
+            return None
+        if not isinstance(container[key], list):
+            self.add(path, "must be a list")
+            return None
+        return container[key]
+
+    def mapping(self, container, key, path, *, required=True):
+        if key not in container:
+            if required:
+                self.add(path, "is required")
+            return None
+        if not isinstance(container[key], dict):
+            self.add(path, "must be an object")
+            return None
+        return container[key]
+
+
+def _check_flag(config, out):
+    flag = out.mapping(config, "flag", "flag")
+    if flag is None:
+        return
+    for key in ("project", "environment", "key", "context_kind"):
+        out.text(flag, key, f"flag.{key}")
+    if flag.get("kind") not in ("backend", "app"):
+        out.add("flag.kind", f"must be backend or app, got {flag.get('kind')!r}")
+    if not isinstance(flag.get("new_path_variation"), bool):
+        out.add("flag.new_path_variation", "must be true or false")
+    part = flag.get("moving_part")
+    if part != "fallthrough" and not (isinstance(part, dict) and _is_text(part.get("rule_id"))):
+        out.add("flag.moving_part", 'must be "fallthrough" or {"rule_id": "<id>"}')
+    for key in ("bucket_by", "rule_label"):
+        if flag.get(key) is not None and not _is_text(flag[key]):
+            out.add(f"flag.{key}", "must be null or a non-empty string")
+    envs = out.listing(flag, "test_environments", "flag.test_environments")
+    if envs is not None and not all(_is_text(e) for e in envs):
+        out.add("flag.test_environments", "must hold non-empty strings")
+    out.number(flag, "version_ceiling", "flag.version_ceiling", above=0)
+    if _is_number(flag.get("version_ceiling")) and flag["version_ceiling"] > 1:
+        out.add("flag.version_ceiling", f"is out of range: {flag['version_ceiling']!r}")
+
+
+def _check_ladder(config, out):
+    ladder = out.mapping(config, "ladder", "ladder")
+    if ladder is None:
+        return
+    steps = out.listing(ladder, "steps", "ladder.steps", required=True)
+    if steps is not None and (not steps or not all(_is_number(s) and 0 < s <= 100 for s in steps)
+                              or steps != sorted(set(steps))):
+        out.add("ladder.steps", "must be a non-empty, strictly ascending list of percentages above 0 up to 100")
+    dwell = out.mapping(ladder, "dwell_hours", "ladder.dwell_hours")
+    known = {f"{s:g}" for s in steps or [] if _is_number(s)}
+    for key, hours in (dwell or {}).items():
+        path = f"ladder.dwell_hours.{key}"
+        if known and key not in known:
+            out.add(path, "is not a step in ladder.steps")
+        elif not _is_number(hours) or hours <= 0:
+            out.add(path, f"must be hours above 0, got {hours!r}")
+    out.number(ladder, "auto_ceiling", "ladder.auto_ceiling", minimum=0)
+    try:
+        rm_common.parse_window(ladder.get("step_window_utc"))
+    except rm_common.UsageError as error:
+        out.add("ladder.step_window_utc", str(error))
+    days = ladder.get("step_days")
+    if not isinstance(days, list) or not days or not set(days) <= set(rm_common.WEEKDAYS):
+        out.add("ladder.step_days", f"must be a non-empty list drawn from {rm_common.WEEKDAYS}")
+
+
+def _check_cadence(config, out):
+    bands = out.listing(config, "cadence", "cadence", required=True)
+    if bands is None:
+        return
+    top = 0
+    for i, band in enumerate(bands):
+        path = f"cadence[{i}]"
+        if not isinstance(band, dict):
+            out.add(path, "must be an object")
+            continue
+        out.number(band, "max_pct", f"{path}.max_pct", required=True, above=0)
+        out.number(band, "hours", f"{path}.hours", required=True, above=0)
+        if _is_number(band.get("max_pct")):
+            top = max(top, band["max_pct"])
+    steps = (config.get("ladder") or {}).get("steps")
+    reach = max((s for s in steps if _is_number(s)), default=100) if isinstance(steps, list) else 100
+    if not bands or top < reach:
+        out.add("cadence", f"no band covers up to {reach:g}%")
+
+
+def _check_entries(contexts, key, out):
+    entries = out.listing(contexts, key, f"contexts.{key}")
+    for i, entry in enumerate(entries or []):
+        path = f"contexts.{key}[{i}]"
+        if not isinstance(entry, dict) or not _is_text(entry.get("key")):
+            out.add(f"{path}.key", "needs a non-empty string")
+        elif not isinstance(entry.get("attributes", {}), dict):
+            out.add(f"{path}.attributes", "must be an object")
+
+
+def _check_query(path, query, out, *, sites_allowed=False):
+    if not _is_text(query):
+        out.add(path, "needs a query string")
+        return
+    try:
+        nr_gate.render(query, 0, 1, sites=["x"])
+    except rm_common.UsageError as error:
+        out.add(path, str(error))
+    for name in sorted(set(re.findall(r"\{(\w+)\}", query)) - set(QUERY_PLACEHOLDERS)):
+        out.add(f"{path}.placeholder", f"unknown placeholder {{{name}}}")
+    if "{sites}" in query and not sites_allowed:
+        out.add(f"{path}.sites", "{sites} is only allowed in raw sources")
+
+
+def _check_source(path, src, out, *, needs_n=False):
+    if not isinstance(src, dict):
+        out.add(path, "must be an object")
+        return
+    kind = src.get("kind")
+    if kind not in SOURCE_KINDS:
+        out.add(f"{path}.kind", f"must be one of {SOURCE_KINDS}, got {kind!r}")
+    query = src.get("query")
+    _check_query(f"{path}.query", query, out, sites_allowed=kind == "raw")
+    if kind == "raw":
+        if not _is_text(src.get("value_field")):
+            out.add(f"{path}.value_field", "needs a non-empty string")
+        try:
+            nr_gate.stat([1], src.get("stat", "count"))
+        except rm_common.UsageError as error:
+            out.add(f"{path}.stat", str(error))
+        if _is_text(query):
+            try:
+                nr_gate.validate_config({"gates": [{"source": src}]})
+            except rm_common.UsageError as error:
+                out.add(f"{path}.query.limit", str(error))
+    elif kind in ("aggregate", "facet") and _is_text(query):
+        for alias in ("value", "n") if needs_n else ("value",):
+            if not re.search(rf"\bAS\s+{alias}\b", query, re.I):
+                out.add(f"{path}.query.alias", f"must alias a column AS {alias}")
+
+
+def _check_gate(i, gate, config, accounts, out):
+    path = f"gates[{i}]"
+    if not isinstance(gate, dict):
+        out.add(path, "must be an object")
+        return
+    out.text(gate, "name", f"{path}.name")
+    role = gate.get("role")
+    if role not in GATE_ROLES:
+        out.add(f"{path}.role", f"must be one of {GATE_ROLES}, got {role!r}")
+    account = gate.get("account", "main")
+    if account not in accounts:
+        out.add(f"{path}.account", f"{account!r} is not a key of newrelic.accounts")
+    out.number(gate, "min_n", f"{path}.min_n", minimum=0)
+    rule = gate.get("rule")
+    judged = role not in ("errors", "wrong_host")
+    if (judged or rule is not None) and rule not in nr_gate.RULES:
+        out.add(f"{path}.rule", f"must be one of {nr_gate.RULES}, got {rule!r}")
+    out.number(gate, "threshold", f"{path}.threshold", minimum=0)
+    if judged and "threshold" not in gate:
+        if rule not in nr_gate.SHARE_RULES:
+            out.add(f"{path}.threshold", "is required")
+        elif not _is_number(gate.get("threshold_factor")):
+            out.add(f"{path}.threshold_factor", "needs threshold or threshold_factor")
+    needs_n = role == "wrong_host" or rule == "max_rate" or rule in nr_gate.SHARE_RULES
+    source = out.mapping(gate, "source", f"{path}.source")
+    if source is not None:
+        _check_source(f"{path}.source", source, out, needs_n=needs_n)
+    if role == "errors":
+        n_source = out.mapping(gate, "n_source", f"{path}.n_source")
+        if n_source is not None:
+            _check_source(f"{path}.n_source", n_source, out)
+        if config.get("exclusions") and source and "{exclusions}" not in str(source.get("query")):
+            out.add(f"{path}.source.query.exclusions", "exclusions are configured but the query has no {exclusions}")
+    other = {"max_ratio_vs_baseline": "baseline", "max_ratio_vs_control": "control"}.get(rule)
+    if other:
+        side = out.mapping(gate, other, f"{path}.{other}")
+        if side is not None:
+            _check_source(f"{path}.{other}", side, out)
+            if other == "baseline":
+                out.number(side, "offset_hours", f"{path}.baseline.offset_hours", above=0)
+            if "{sites}" in str(side.get("query")) and not _is_text((source or {}).get("sites_field")):
+                out.add(f"{path}.source.sites_field", "is required because the baseline query uses {sites}")
+
+
+def _check_contexts(config, accounts, out):
+    contexts = out.mapping(config, "contexts", "contexts")
+    if contexts is None:
+        return
+    for key in ("internal", "excluded"):
+        _check_entries(contexts, key, out)
+    targets = out.listing(contexts, "internal_targets", "contexts.internal_targets")
+    if targets is not None and not all(_is_text(t) for t in targets):
+        out.add("contexts.internal_targets", "must hold non-empty strings")
+    out.number(contexts, "sample_size", "contexts.sample_size", above=0)
+    sample = out.mapping(contexts, "sample", "contexts.sample")
+    if sample is None:
+        return
+    if "fixed" in sample:
+        _check_entries(sample, "fixed", out)
+    elif "nrql" not in sample:
+        out.add("contexts.sample", 'needs "fixed" or "nrql"')
+    else:
+        _check_query("contexts.sample.nrql", sample["nrql"], out)
+        out.text(sample, "key_field", "contexts.sample.key_field")
+        if sample.get("account") not in accounts:
+            out.add("contexts.sample.account", f"{sample.get('account')!r} is not a key of newrelic.accounts")
+        out.mapping(sample, "attribute_fields", "contexts.sample.attribute_fields", required=False)
+
+
+def _placeholder_paths(node, path=""):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield from _placeholder_paths(value, f"{path}.{key}" if path else str(key))
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            yield from _placeholder_paths(value, f"{path}[{i}]")
+    elif isinstance(node, str) and PLACEHOLDER_VALUE.search(node):
+        yield path, node
+
+
+def config_problems(config, *, allow_placeholders=False):
+    """Problems in a parsed config.json as [{path, problem}]; empty when the scripts can read it."""
+    out = _Problems()
+    if config.get("schema_version") != rm_common.SCHEMA_VERSION:
+        out.add("schema_version", f"is {config.get('schema_version')!r}; this skill reads {rm_common.SCHEMA_VERSION}")
+    _check_flag(config, out)
+    _check_ladder(config, out)
+    _check_cadence(config, out)
+    newrelic = out.mapping(config, "newrelic", "newrelic")
+    accounts = {}
+    if newrelic is not None:
+        accounts = out.mapping(newrelic, "accounts", "newrelic.accounts") or {}
+        if not accounts:
+            out.add("newrelic.accounts", "needs at least one account")
+        for name, account_id in accounts.items():
+            if not (isinstance(account_id, str) and account_id.isdigit()):
+                out.add(f"newrelic.accounts.{name}", f"must be an account id of digits, got {account_id!r}")
+        out.number(newrelic, "retention_days", "newrelic.retention_days", above=0)
+    _check_contexts(config, accounts, out)
+    gates = out.listing(config, "gates", "gates", required=True)
+    for i, gate in enumerate(gates or []):
+        _check_gate(i, gate, config, accounts, out)
+    hard = out.mapping(config, "hard", "hard")
+    for key in ("min_sites", "max_rate_pct", "wrong_host_share"):
+        if hard is not None:
+            out.number(hard, key, f"hard.{key}", required=True, minimum=0)
+    for i, entry in enumerate(out.listing(config, "exclusions", "exclusions") or []):
+        for key in ("where", "reason"):
+            if not isinstance(entry, dict) or not _is_text(entry.get(key)):
+                out.add(f"exclusions[{i}].{key}", "needs a non-empty string")
+    for key in ("flag_off_grant", "rollback_lag_measured"):
+        if key in config and not isinstance(config[key], bool):
+            out.add(key, "must be true or false")
+    out.number(config, "hold_at_100_days", "hold_at_100_days", minimum=0)
+    if not allow_placeholders:
+        for path, value in _placeholder_paths(config):
+            out.add(path, f"placeholder value still present: {value!r}")
+    return out.items
+
+
+def cmd_validate_config(paths, args):
+    try:
+        config = rm_common.read_json(paths["config"])
+    except FileNotFoundError:
+        return [{"path": "config.json", "problem": f"not found: {paths['config']}"}]
+    except json.JSONDecodeError as error:
+        return [{"path": "config.json", "problem": f"is not valid JSON: {error}"}]
+    if not isinstance(config, dict):
+        return [{"path": "config.json", "problem": "must be a JSON object"}]
+    problems = config_problems(config, allow_placeholders=args.allow_placeholders)
+    if args.only:
+        wanted = set(args.only.split(","))
+        problems = [p for p in problems if re.split(r"[.\[]", p["path"], maxsplit=1)[0] in wanted]
+    return problems
+
+
 def _parser():
     parser = argparse.ArgumentParser(description="Rollout state file operations.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -334,6 +652,8 @@ def _parser():
                 ("--go-quote", str, False))
     lease.add_argument("action", choices=["claim", "refresh", "release"])
     add("finish", ("--quote", str, True))
+    check = add("validate-config", ("--only", str, False))
+    check.add_argument("--allow-placeholders", action="store_true")
     return parser
 
 
@@ -346,6 +666,10 @@ COMMANDS = {"approve": cmd_approve, "calibrate": cmd_calibrate, "windows": cmd_w
 def main(argv=None, *, now=rm_common.now_ms, env=os.environ):
     args = _parser().parse_args(argv)
     paths = rm_common.folder_paths(args.folder)
+    if args.cmd == "validate-config":
+        problems = cmd_validate_config(paths, args)
+        rm_common.emit(problems, f"validate-config: {len(problems)} problem(s)" if problems else "validate-config: ok")
+        return 64 if problems else 0
     try:
         with rm_common.state_lock(paths["state"]):
             if args.cmd == "init":

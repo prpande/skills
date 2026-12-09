@@ -6,7 +6,9 @@ is a premise to check, not a fact.
 
 ## 1. Read the live flag and its history
 
-1. Write `config.json` with the `flag` section, then run `ld_state.py --config <folder>/config.json`.
+1. Write `config.json` with `schema_version` and the `flag` section, then run
+   `rollout_state.py validate-config --folder <folder> --only schema_version,flag`.
+   Stop on any problem, fix it and rerun. Then run `ld_state.py --config <folder>/config.json`.
 2. Run `ldcli audit-log list --spec "proj/<project>:env/*:flag/<key>" -o json`.
 3. Rebuild the step history from the audit entries. For each change, note
    the time, the member, what changed and the comment.
@@ -28,9 +30,12 @@ description tracks the percentage.
 Write `contexts` and `flag.test_environments` into `config.json` now, as
 `modes/plan.md` section 5 describes (internal, excluded, a sample source).
 
-Run `ld_served.py` on the internal, excluded and sampled contexts. Where
-traffic allows, run the cohort gate once over the last day, to confirm the
-observed split matches the configured percentage.
+Run `rollout_state.py validate-config --folder <folder>` on the whole file
+and stop on any problem. Then run `ld_served.py` on the internal, excluded
+and sampled contexts. Where traffic allows, run the `new-path-site-share`
+gate from `references/config.example.json` once over the last day, to
+confirm the share of sites on the new path matches the configured
+percentage.
 
 ## 4. Record the baseline
 

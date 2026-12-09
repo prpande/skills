@@ -44,6 +44,7 @@ value. Times are epoch milliseconds, UTC. Weights are thousandths, so 1% =
 | `contexts.excluded` | contexts that must not get the new path |
 | `contexts.sample` | `{"fixed": [contexts]}` or `{"nrql": "<query>", "account", "key_field", "attribute_fields": {"<ld attr>": "<nr field>"}}` |
 | `contexts.sample_size` | how many ordinary contexts `ld_served.py` evaluates (default 200) |
+| `contexts.min_call_interval_seconds` | pause between `ld_served.py` evaluate calls (default 1); a 429 is retried after 2, 4, 8, 16 s (or the CLI's Retry-After), at most 60 s in total |
 | `newrelic.accounts` | `{"<name>": "<account id>"}`; gates name an account |
 | `newrelic.retention_days` | windows older than this cannot be checked (default 8); `approve` refuses unless it covers the slowest cadence plus the largest baseline `offset_hours`, 5 minutes of settle time and 30 minutes of late cron fire |
 | `gates` | the core gate and extras (see `gates.md`) |
@@ -93,3 +94,4 @@ All take `--folder <dir>`.
 | `open-trip --kind --summary` / `resolve-trip --id --resolution` | trips outside checks (e.g. an outside flag change) |
 | `lease claim\|refresh\|release --owner-name --owner-id --now [--go-quote]` | one session per rollout; `--now` ahead of the clock is refused |
 | `finish --quote` | done; release the lease; unregister |
+| `validate-config [--only <keys>] [--allow-placeholders]` | check `config.json` against what the scripts read; prints a JSON list of `{path, problem}` and exits 64 when it is not empty, 0 with `[]`. Needs no `state.json`. `--only schema_version,flag` limits the report to those top-level keys while the file is half-written; `--allow-placeholders` accepts `<...>`, `REPLACE`/`TODO`/`CHANGEME`, `example-` prefixes and all-zero account ids, which are otherwise problems |
