@@ -1,0 +1,162 @@
+# Gates
+
+`nr_gate.py` applies the mechanical parts. The session applies the judgment
+parts and writes what it decided into the check report.
+
+## Core gate (every rollout)
+
+1. **Countable unexpected 500s on the flag path** (`role: errors`).
+   - Counted: HTTP 500 on the flag path, and 401/403/404 the change could cause.
+     The example query counts all four codes; the plan narrows the list to
+     the client-visible 4xx the new path can return. Drop any 4xx code that
+     ordinary clients already trigger, because it counts toward `hard`.
+   - Not counted:
+     - 499 client cancels. They are never errors, but they stay in latency.
+     - 503s, network errors and timeouts. The latency rules and the wrong-host backstop cover them.
+     - 500s matching an `exclusions` entry.
+   - **Adding an exclusion:** add one only after showing the same error on
+     routes that never read the flag, in the same hours. Write that evidence
+     into the entry. Adding an exclusion changes `config.json`, so automatic
+     steps stop until the user re-approves.
+   - **Verdict:** countable rows at 2+ sites, or above `hard.max_rate_pct`
+     (0.1%) of flag-path rows in the interval, give `hard`. Every counted
+     code feeds that rule, 4xx included, so a 4xx code in the query can
+     switch the flag off under the grant. List only 4xx codes the change
+     could cause that never occur in ordinary traffic. Any count above
+     the gate's `threshold` (0 by default) gives a trip. No flag-path rows
+     in the interval (`n_source` empty or 0) gives `thin`, whatever `min_n` is.
+     Errors at 2+ sites give `hard` even when the `n_source` query is
+     unavailable or rejected; the total and rate are then reported as unknown.
+     Likewise, once `hard` is established, an exclusion-count query that is
+     unavailable or rejected does not undo it; that exclusion is listed with
+     a null count and its own error.
+2. **Wrong-host backstop** (`role: wrong_host`). A host whose 503s or
+   network errors are above half its flag-path calls, with n ≥ `min_n`,
+   gives `hard`. A wrong host fails everything. With no failing host in
+   view, an empty result or a facet at its `LIMIT` is `thin`, because a bad
+   host may sit past the limit. Rows without `value` and `n` exit 64.
+3. **Latency against a like-for-like baseline** (`role: latency`,
+   `max_ratio_vs_baseline`).
+   - **What is compared:** flag-path p95 in the window against the same
+     sites' p95 at the same weekday and hour a week earlier, n ≥ 50 on each
+     side. The threshold comes from the plan; 1.5× is the starting value.
+   - **Like-for-like:** both sides keep 499s. The baseline is restricted to
+     the control path (`newPath IS NOT TRUE`), so it is those sites' control-path p95.
+   - **Site list:** it comes from the flag-path rows (`sites_field`). The
+     baseline query filters to those sites through `{sites}`, run in chunks
+     of 250.
+   - **No site attribute on the control:** compare with the live control in
+     the same window (`max_ratio_vs_control`), and label the result
+     "mixed sites" in the report.
+   - **One or two sites drive the trip** (it goes away without them):
+     compare each with its own history (same weekday, past four weeks,
+     hour ±1) before calling the trip.
+4. **Volume sanity** (`role: volume`, `min_share` with `threshold_factor`).
+   The flag-path share should be close to step × `version_ceiling`. A share
+   far off means the split or the telemetry is wrong, and that is a trip.
+   The share is request-weighted. When buckets are whole sites, uneven
+   traffic per site can fail a correct low step (1-10%) or let one large
+   site hide sites that never switched, so pair the volume gate with a
+   `cohort` gate counting sites.
+
+## Cohort and leak check (`role: cohort`)
+
+The sites (or other bucket keys) on the new path should roughly match the
+step. Leaks are flag-off sites reaching the new path, or flag-on sites
+reaching the old path. Leaks stay under a plan threshold, 3% by default,
+using `max_share` with an absolute `threshold`. Cached flag values cause a
+little leakage.
+
+## Extras (per change, written at plan time)
+
+An extra covers anything the change can break without a 500:
+- parity or shadow mismatches against a baseline rate;
+- null or missing fields per 1,000 rows;
+- partial-failure warnings;
+- slow-call share above a cut-off.
+
+Each extra names its query, rule, threshold and `min_n`. The plan says why
+the extra exists. Write-path changes with too little volume for rates use
+`max_count` 0 on server errors, plus a synthetic case matrix the user
+approves. Record every created id, then read each one back.
+
+## Gate entry shape
+
+```json
+{"name": "...", "role": "errors|wrong_host|latency|volume|cohort|extra",
+ "rule": "max_count|max_rate|max_ratio_vs_baseline|max_ratio_vs_control|min_share|max_share",
+ "threshold": 1.5, "threshold_factor": 0.7, "per": 1000, "min_n": 50, "account": "main",
+ "source": {...}, "baseline": {...}, "control": {...}, "n_source": {...}}
+```
+
+### Source kinds
+
+| Kind | Query returns | Scored as |
+|---|---|---|
+| `aggregate` | one row `{value, n}`: alias your columns `AS value`, `AS n` | `value`, `n` |
+| `facet` | rows `{facet, <attr>, value, n}`; rows without `value` exit 64 | sum of `value`, sum of `n` |
+| `raw` | rows with `value_field` (and `sites_field`) | `stat` over values: `p50`, `p95`, `p99`, `mean`, `count` |
+
+- Set `"ranking": true` on a facet source when only the top rows matter.
+  Without it, a facet that returns exactly its `LIMIT` rows (10 when no
+  LIMIT, 5,000 for MAX) is capped, and the gate's result is `thin`.
+- `baseline` takes `offset_hours` (168 = one week).
+
+### Placeholders
+
+| Placeholder | Filled with |
+|---|---|
+| `{since}`, `{until}` | epoch ms. Required as `SINCE {since} UNTIL {until}` in every query |
+| `{sites}` | quoted site ids, 250 per query (`raw` only) |
+| `{exclusions}` | `AND NOT (<where>)` for each exclusion (errors gates) |
+
+### Rule results
+
+- Below `min_n` on either side, the result is `thin`. It is not clean and not a trip.
+- `max_rate` is `value / n × per`; `per` defaults to 1000.
+- `min_share` and `max_share` compare `value / n` with `threshold`, or with
+  `threshold_factor × step/100 × version_ceiling`.
+
+## Verdicts
+
+| Verdict | Meaning | Exit |
+|---|---|---|
+| `clean` | every gate passed with enough data, no cap hit | 0 |
+| `trip` | a gate failed; report "RULE TRIPPED"; the user decides | 1 |
+| `hard` | hard thresholds above; flag-off under the grant | 2 |
+| `thin` | too little data, a cap hit, or no gates; not clean, not a trip | 3 |
+
+A gate whose query is rejected, or that lacks a required key such as `source`,
+exits 64 with no verdict, unless another gate already gave `hard`. Then the
+`hard` verdict is reported, the bad gate counts as `thin`, and `config_errors`
+lists the problem.
+
+The session can disagree with a script verdict only by recording a
+`--session-verdict` with a `--reason`. A script `trip` or `hard` opens a trip
+whatever the session verdict says, so the next step still needs the user's
+go. To stop a cause tripping again, add an exclusion to the config, which
+needs re-approval. The session never records `clean` over `thin`, and
+`rollout_state.py` refuses it.
+
+## NRQL rules `nr_gate.py` enforces
+
+- Explicit `SINCE`/`UNTIL` in epoch ms. A `dateOf`/`hourOf` facet without
+  `WITH TIMEZONE 'UTC'` exits 64.
+- A `raw` query must end in `LIMIT MAX`; without it New Relic returns 100
+  rows and says nothing, so `nr_gate.py` exits 64.
+- A raw pull that returns exactly 5,000 rows is split in half recursively.
+  At a one-minute window that still hits the cap, the result is capped
+  (`thin`).
+- Never `FACET` with `TIMESERIES`: the CLI returns empty output. Use
+  `dateOf`/`hourOf` facets or `cases()`.
+- Percentiles are computed locally from raw rows, so pieces of a split window
+  merge correctly.
+- Gate signals come from events, attributes, or INFO-level logs, never from
+  a log level the account does not ship.
+
+## newrelic CLI output (checked live)
+
+- `newrelic nrql query --accountId <id> --query "<q>"` prints a JSON array.
+- An aggregate gives `[{"value": ...}]`.
+- A facet gives `[{"facet": ..., "<attr>": ..., "value": ..., "n": ...}]`.
+- A raw select gives `[{"<field>": ..., "timestamp": ...}]`.
