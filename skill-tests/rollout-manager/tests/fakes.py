@@ -72,6 +72,7 @@ class FakeLd:
         self.evaluator = evaluator
         self.audit = audit or []
         self.fail = None
+        self.fail_evaluate = None
         self.rate_limited_evaluations = set()
         self.rate_limit_body = '{"code":"rate_limited","message":"Rate limit exceeded"}'
         self.evaluations = 0
@@ -84,6 +85,9 @@ class FakeLd:
         verb = argv[1:3]
         if verb == ["contexts", "evaluate-instance"]:
             self.evaluations += 1
+            if self.fail_evaluate:
+                code, out = self.fail_evaluate
+                return done(out, code)
             if self.evaluations in self.rate_limited_evaluations:
                 return done(self.rate_limit_body, 1)
         if verb == ["flags", "get"]:

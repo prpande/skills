@@ -294,6 +294,17 @@ class RecordCheckTests(Base):
         self.assertEqual(self.state()["checks"][0]["verdict"], "short")
         self.assertEqual(rollout_state.open_trips(self.state()), [])
 
+    def test_session_short_over_script_thin_is_refused_but_other_downgrades_stand(self):
+        args = ["--start", str(T), "--end", str(T + H), "--report", "r.md"]
+        self.assertEqual(self.run_cmd("record-check", *args, "--verdict", "thin", "--session-verdict", "short",
+                                      "--reason", "no rows", now=T + H)[0], 1)
+        self.assertEqual(self.state()["checks"], [])
+        self.assertEqual(self.run_cmd("record-check", *args, "--verdict", "short", "--session-verdict", "thin",
+                                      "--reason", "too few sites", now=T + H)[0], 0)
+        self.assertEqual(self.run_cmd("record-check", *args, "--verdict", "thin", "--session-verdict", "trip",
+                                      "--reason", "saw errors", now=T + H)[0], 0)
+        self.assertEqual([t["kind"] for t in rollout_state.open_trips(self.state())], ["trip"])
+
     def pooled(self, start, end, verdict="clean", now=None):
         return self.run_cmd("record-pooled", "--start", str(start), "--end", str(end), "--verdict", verdict,
                             "--report", "pooled.md", now=now or end)
@@ -327,10 +338,69 @@ class RecordCheckTests(Base):
         flip = T - DAY
         self.put_state(steps=[{"from": None, "to": 1, "version": 5, "at": flip, "how": "go", "quote": "q"}])
         self.assertEqual(self.pooled(flip, T - H, "trip")[0], 0)
-        self.assertEqual(self.pooled(flip, T, "hard")[0], 0)
         trips = rollout_state.open_trips(self.state())
-        self.assertEqual([t["kind"] for t in trips], ["trip", "hard"])
+        self.assertEqual([t["kind"] for t in trips], ["trip"])
         self.assertIn("pooled check", trips[0]["summary"])
+        self.assertEqual(trips[0]["source"], "pooled")
+        self.run_cmd("resolve-trip", "--id", trips[0]["id"], "--resolution", "looked", now=T - H)
+        self.assertEqual(self.pooled(flip, T, "hard")[0], 0)
+        self.assertEqual([t["kind"] for t in rollout_state.open_trips(self.state())], ["hard"])
+
+    def test_pooled_check_opens_a_trip_only_when_it_is_worse_than_any_pooled_trip_this_step(self):
+        flip = T - DAY
+        self.put_state(steps=[{"from": None, "to": 1, "version": 5, "at": flip, "how": "go", "quote": "q"}])
+        self.assertEqual(self.pooled(flip, T - 4 * H, "trip")[0], 0)
+        self.assertEqual(self.pooled(flip, T - 3 * H, "trip")[0], 0)
+        first = rollout_state.open_trips(self.state())[0]["id"]
+        self.run_cmd("resolve-trip", "--id", first, "--resolution", "looked", now=T - 3 * H)
+        self.assertEqual(self.pooled(flip, T - 2 * H, "trip")[0], 0)
+        self.assertEqual(self.pooled(flip, T - H, "hard")[0], 0)
+        self.assertEqual(self.pooled(flip, T, "hard")[0], 0)
+        state = self.state()
+        self.assertEqual([t["kind"] for t in state["trips"]], ["trip", "hard"])
+        self.assertEqual(len(state["pooled"]), 5)
+
+    def test_other_open_trip_does_not_suppress_a_pooled_trip(self):
+        flip = T - DAY
+        self.put_state(steps=[{"from": None, "to": 1, "version": 5, "at": flip, "how": "go", "quote": "q"}])
+        self.run_cmd("open-trip", "--kind", "outside-change", "--summary", "someone else wrote it")
+        self.assertEqual(self.pooled(flip, T, "trip")[0], 0)
+        self.assertEqual([t.get("source") for t in self.state()["trips"]], [None, "pooled"])
+
+    def test_pooled_check_must_end_after_the_newest_for_this_step(self):
+        flip = T - DAY
+        self.put_state(steps=[{"from": None, "to": 1, "version": 5, "at": flip, "how": "go", "quote": "q"}])
+        self.assertEqual(self.pooled(flip, T - H)[0], 0)
+        before = self.state()
+        for end in (T - H, T - 2 * H):
+            self.assertEqual(self.pooled(flip, end, "trip")[0], 1, end)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.pooled(flip, T)[0], 0)
+
+    def test_pooled_check_from_an_earlier_step_does_not_block_this_step(self):
+        flip = T - DAY
+        self.put_state(steps=[{"from": None, "to": 1, "version": 5, "at": flip - 2 * DAY, "how": "go", "quote": "q"}])
+        self.assertEqual(self.pooled(flip - 2 * DAY, T - H)[0], 0)
+        self.put_state(steps=[{"from": None, "to": 1, "version": 5, "at": flip - 2 * DAY, "how": "go", "quote": "q"},
+                              {"from": 1, "to": 10, "version": 6, "at": flip, "how": "go", "quote": "q"}])
+        self.assertEqual(self.pooled(flip, T - 2 * H)[0], 0)
+
+    def test_pooled_start_on_a_non_adopted_step_must_be_the_flip(self):
+        flip = T - DAY
+        self.put_state(steps=[{"from": None, "to": 1, "version": 5, "at": flip, "how": "go", "quote": "q"}])
+        before = self.state()
+        self.assertEqual(self.pooled(flip + 1, T)[0], 1)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.pooled(flip, T)[0], 0)
+
+    def test_pooled_start_on_an_adopted_step_may_be_up_to_plan_approval(self):
+        flip, approved = T - 20 * DAY, T - DAY
+        self.put_state(steps=[{"from": None, "to": 10, "version": 5, "at": flip, "how": "adopted", "quote": "q"}],
+                       plan={"approved_at": approved, "quote": "go", "plan_sha": "x", "config_sha": "y"})
+        before = self.state()
+        self.assertEqual(self.pooled(approved + 1, T)[0], 1)
+        self.assertEqual(self.state(), before)
+        self.assertEqual(self.pooled(approved, T)[0], 0, self.err)
 
     def test_trip_lifecycle(self):
         self.run_cmd("open-trip", "--kind", "outside-change", "--summary", "v9 written by someone else")
@@ -501,16 +571,41 @@ class ValidateConfigTests(Base):
         self.assertEqual(code, 0 if not problems else 64, problems)
         return [p["path"] for p in problems]
 
+    FILLS = {"<app-name>": "orders-api", "<host-a>": "host-a.internal", "<host-b>": "host-b.internal",
+             "<internal-site-key>": "site-1", "<excluded-site-key>": "site-2", "<flag-key>": "orders-flag"}
+
     def fill_placeholders(self, config):
         config["flag"]["project"] = "orders"
         config["newrelic"]["accounts"] = {"main": "1234567"}
+
+        def fill(node):
+            if isinstance(node, dict):
+                return {k: fill(v) for k, v in node.items()}
+            if isinstance(node, list):
+                return [fill(v) for v in node]
+            if isinstance(node, str):
+                for marker, value in self.FILLS.items():
+                    node = node.replace(marker, value)
+            return node
+        config.update(fill(dict(config)))
 
     def test_example_passes_when_placeholders_are_allowed(self):
         code, problems = self.validate("--allow-placeholders")
         self.assertEqual((code, problems), (0, []))
 
     def test_example_placeholders_are_reported_by_default(self):
-        self.assertEqual(sorted(self.paths()), ["flag.project", "newrelic.accounts.main"])
+        paths = self.paths()
+        for path in ("flag.project", "flag.key", "newrelic.accounts.main", "contexts.internal[0].key",
+                     "contexts.internal_targets[0]", "contexts.excluded[0].key", "contexts.sample.nrql",
+                     "gates[0].source.query", "gates[1].source.query", "gates[2].baseline.query"):
+            self.assertIn(path, paths)
+
+    def test_nrql_comparisons_are_not_placeholders(self):
+        def mutate(config):
+            self.fill_placeholders(config)
+            config["gates"][0]["source"]["query"] = config["gates"][0]["source"]["query"].replace(
+                "newPath IS TRUE", "duration <= 5 AND httpResponseCode >= 500 AND a<5 AND b>3 AND c<d AND e>f")
+        self.assertEqual(self.paths(mutate=mutate), [])
 
     def test_filled_example_passes_without_the_flag(self):
         self.assertEqual(self.paths(mutate=self.fill_placeholders), [])
@@ -561,6 +656,12 @@ class ValidateConfigTests(Base):
             "flag.test_environments": lambda c: c["flag"].update(test_environments="test"),
             "ladder.steps": lambda c: c["ladder"].update(steps=[10, 1, 100]),
             "ladder.dwell_hours.10": lambda c: c["ladder"]["dwell_hours"].update({"10": 0}),
+            "ladder.dwell_hours.abc": lambda c: c["ladder"]["dwell_hours"].update({"abc": 24}),
+            "ladder.dwell_hours.37.0": lambda c: c["ladder"]["dwell_hours"].update({"37.0": 24}),
+            "cadence[1].max_pct": lambda c: c["cadence"][1].update(max_pct=1),
+            "contexts.sample_size": lambda c: c["contexts"].update(sample_size=True),
+            "contexts.min_call_interval_seconds": lambda c: c["contexts"].update(min_call_interval_seconds=-1),
+            "contexts.segment_attributes": lambda c: c["contexts"].update(segment_attributes="plan"),
             "ladder.auto_ceiling": lambda c: c["ladder"].update(auto_ceiling="50"),
             "ladder.step_window_utc": lambda c: c["ladder"].update(step_window_utc="5-6"),
             "ladder.step_days": lambda c: c["ladder"].update(step_days=["Monday"]),
@@ -576,6 +677,7 @@ class ValidateConfigTests(Base):
             "newrelic.accounts.main": lambda c: c["newrelic"]["accounts"].update(main="acct"),
             "newrelic.retention_days": lambda c: c["newrelic"].update(retention_days=0),
             "hard.wrong_host_share": lambda c: c["hard"].pop("wrong_host_share"),
+            "hard.min_sites": lambda c: c["hard"].update(min_sites=0),
             "hard.max_rate_pct": lambda c: c["hard"].update(max_rate_pct="0.1"),
             "hard.min_rows_for_rate": lambda c: c["hard"].update(min_rows_for_rate=-5),
             "exclusions[0].where": lambda c: c.update(exclusions=[{"reason": "r"}]),
@@ -619,11 +721,108 @@ class ValidateConfigTests(Base):
             "gates[2].source.query.limit": lambda c: c["gates"][2]["source"].update(
                 query="SELECT duration, siteId FROM Transaction SINCE {since} UNTIL {until}"),
             "gates[3].threshold_factor": lambda c: c["gates"][3].pop("threshold_factor"),
+            "gates[3].threshold": lambda c: c["gates"][3].update(threshold=1.5),
+            "gates[0].source.query.facet": lambda c: c["gates"][0]["source"].update(
+                query="SELECT count(*) AS value FROM Transaction SINCE {since} UNTIL {until}"),
+            "gates[0].source.kind": lambda c: c["gates"][0]["source"].update(kind="aggregate"),
         }
         for path, mutate in cases.items():
             with self.subTest(path):
                 self.config = rm_common.read_json(EXAMPLE)
                 self.assertIn(path, self.paths("--allow-placeholders", mutate=mutate))
+
+    def test_sites_field_is_only_read_from_a_raw_source(self):
+        def mutate(config):
+            config["gates"][2]["source"]["kind"] = "aggregate"
+        self.assertIn("gates[2].source.sites_field", self.paths("--allow-placeholders", mutate=mutate))
+
+    def test_min_n_needs_an_n_column_on_a_max_count_source(self):
+        def max_count(config):
+            gate = config["gates"][3]
+            gate.update(rule="max_count", threshold=0, min_n=10)
+            gate.pop("threshold_factor")
+            gate["source"]["query"] = "SELECT count(*) AS value FROM Transaction SINCE {since} UNTIL {until}"
+        self.assertIn("gates[3].source.query.alias", self.paths("--allow-placeholders", mutate=max_count))
+        self.config["gates"][3]["min_n"] = 0
+        self.assertEqual(self.paths("--allow-placeholders"), [])
+
+    def test_ratio_gate_with_min_n_needs_n_on_the_comparison_source(self):
+        def mutate(config):
+            gate = config["gates"][2]
+            gate["rule"] = "max_ratio_vs_control"
+            gate.pop("baseline")
+            gate["source"] = {"kind": "aggregate", "query": "SELECT average(duration) AS value, count(*) AS n "
+                                                              "FROM Transaction SINCE {since} UNTIL {until}"}
+            gate["control"] = {"kind": "aggregate", "query": "SELECT average(duration) AS value "
+                                                               "FROM Transaction SINCE {since} UNTIL {until}"}
+        self.assertEqual(self.paths("--allow-placeholders", mutate=mutate), ["gates[2].control.query.alias"])
+
+    def test_alias_keyword_is_case_insensitive_but_the_key_is_exact(self):
+        template = "SELECT count(*) {alias} FROM Transaction FACET siteId LIMIT MAX SINCE {{since}} UNTIL {{until}}"
+        for alias, ok in (("as value", True), ("AS value", True), ("AS 'value'", False), ("AS `value`", False),
+                          ("AS Value", False), ("AS VALUE", False), ("AS values", False)):
+            with self.subTest(alias):
+                self.config = rm_common.read_json(EXAMPLE)
+                self.config["gates"][0]["source"]["query"] = template.format(alias=alias)
+                paths = self.paths("--allow-placeholders")
+                self.assertEqual("gates[0].source.query.alias" not in paths, ok)
+
+    def test_braces_inside_string_literals_are_not_placeholders(self):
+        def mutate(config):
+            config["gates"][0]["source"]["query"] = (
+                "SELECT count(*) AS value FROM Transaction WHERE name = 'WebTransaction/MVC/Orders/GET/{id}' "
+                "AND siteId RLIKE 'a{2}' FACET siteId LIMIT MAX SINCE {since} UNTIL {until}")
+        self.assertEqual(self.paths("--allow-placeholders", mutate=mutate), [])
+
+    def test_dwell_for_an_off_ladder_rung_is_accepted(self):
+        def mutate(config):
+            config["ladder"]["dwell_hours"].update({"37": 48, "12.5": 24})
+        self.assertEqual(self.paths("--allow-placeholders", mutate=mutate), [])
+
+    def test_unused_raw_baseline_still_needs_limit_max(self):
+        def mutate(config):
+            config["gates"][3]["baseline"] = {"kind": "raw", "value_field": "duration",
+                                              "query": "SELECT duration FROM Transaction SINCE {since} UNTIL {until}"}
+        code, problems = self.validate("--allow-placeholders", mutate=mutate)
+        self.assertEqual(code, 64)
+        self.assertTrue(any(p["path"] == "gates[3].baseline.query.limit" and "LIMIT MAX" in p["problem"] for p in problems), problems)
+
+    def test_malformed_types_become_problems_not_crashes(self):
+        cases = {
+            "ladder list": lambda c: c.update(ladder=[1, 2]),
+            "step_window_utc": lambda c: c["ladder"].update(step_window_utc=5),
+            "step_days": lambda c: c["ladder"].update(step_days=[["Mon"]]),
+            "stat": lambda c: c["gates"][2]["source"].update(stat=["p95"]),
+            "account": lambda c: c["gates"][0].update(account=["main"]),
+            "rule": lambda c: c["gates"][3].update(rule=["min_share"]),
+            "sample account": lambda c: c["contexts"]["sample"].update(account=["main"]),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name):
+                self.config = rm_common.read_json(EXAMPLE)
+                code, problems = self.validate("--allow-placeholders", mutate=mutate)
+                self.assertEqual(code, 64)
+                self.assertTrue(problems and all(p["path"] for p in problems), problems)
+
+    def test_unexpected_exception_becomes_one_problem(self):
+        with mock.patch.object(rollout_state, "_check_flag", side_effect=RuntimeError("boom")):
+            code, problems = self.validate("--allow-placeholders")
+        self.assertEqual((code, problems), (64, [{"path": "", "problem": "RuntimeError: boom"}]))
+
+    def test_non_utf8_config_is_a_problem(self):
+        (self.folder / "config.json").write_text(json.dumps(self.config), encoding="utf-16")
+        code, problems = self.run_cmd("validate-config")
+        self.assertEqual((code, [p["path"] for p in problems]), (64, ["config.json"]))
+
+    def test_only_strips_names_and_rejects_unknown_keys(self):
+        self.config = {"schema_version": 1, "flag": self.config["flag"]}
+        self.config["flag"]["project"] = "orders"
+        self.config["flag"]["key"] = "orders-flag"
+        self.assertEqual(self.validate("--only", " schema_version , flag ")[0], 0)
+        for bad in ("flag,nope", "flag,", "flags"):
+            with self.subTest(bad):
+                self.assertEqual(self.run_cmd("validate-config", "--only", bad)[0], 64)
+                self.assertIn("unknown top-level keys", self.err)
 
     def test_wrong_host_query_must_alias_value_and_n(self):
         def mutate(config):
@@ -636,14 +835,19 @@ class ValidateConfigTests(Base):
             config["gates"][2]["rule"] = "max_ratio_vs_control"
         self.assertIn("gates[2].control", self.paths("--allow-placeholders", mutate=mutate))
 
-    def test_example_ships_a_cohort_gate_nr_gate_can_run(self):
+    def test_example_cohort_gate_runs_through_nr_gate(self):
         gate = next(g for g in self.config["gates"] if g["role"] == "cohort")
-        self.assertEqual(gate["rule"], "max_share")
-        self.assertIn("max_share", nr_gate.RULES)
+        outcomes = {}
+        for label, value in (("under", 1), ("over", 5)):
+            result = nr_gate.evaluate(gate, T, T + H, step_pct=10, config=self.config,
+                                      query_fn=lambda query, value=value: [{"value": value, "n": 20}])
+            outcomes[label] = result["result"]
+        self.assertEqual(outcomes, {"under": "pass", "over": "fail"})
 
     def test_only_limits_the_report_to_named_sections(self):
         self.config = {"schema_version": 1, "flag": self.config["flag"]}
         self.config["flag"]["project"] = "orders"
+        self.config["flag"]["key"] = "orders-flag"
         self.assertEqual(self.validate("--only", "schema_version,flag")[0], 0)
         code, problems = self.validate()
         self.assertEqual(code, 64)

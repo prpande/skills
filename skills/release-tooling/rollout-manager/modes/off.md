@@ -6,9 +6,10 @@ new path and the off variation is never served by accident.
 ## When off may run
 
 Only in one of these cases:
-- **Under the grant:** a check returned `hard` and `config.json` has
-  `"flag_off_grant": true`. Run it as soon as `nr_gate.py` returns exit 2,
-  before any diagnostic query, report or check record, then report.
+- **Under the grant:** a window's own check returned `hard` and `config.json`
+  has `"flag_off_grant": true`. Run it as soon as `nr_gate.py` returns exit 2,
+  before any diagnostic query, report or check record, then report. A pooled
+  check's `hard` never runs `off`; it opens a trip and waits for the user.
 - **On request:** the user's own words ask for it. Quote them.
 
 A trip, a latency regression, one site's errors or an extra failing is

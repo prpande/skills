@@ -87,6 +87,14 @@ class ShareTests(unittest.TestCase):
         self.assertFalse(ld_served.sees_zero_hits(200, 1))
 
 
+class UnconfirmedTests(unittest.TestCase):
+    def test_zero_hits_unconfirmed_needs_zero_hits_small_sample_and_nonzero_pct(self):
+        self.assertTrue(ld_served.zero_hits_unconfirmed(0, 200, 1))
+        self.assertFalse(ld_served.zero_hits_unconfirmed(0, 200, 0))
+        self.assertFalse(ld_served.zero_hits_unconfirmed(2, 200, 1))
+        self.assertFalse(ld_served.zero_hits_unconfirmed(0, 500, 1))
+
+
 class EvaluateTests(unittest.TestCase):
     def test_evaluate_reads_reason_and_rule(self):
         ld = fakes.FakeLd(fakes.flag_json(), evaluator=lambda c: (True, "RULE_MATCH", "r-ios"))
@@ -272,11 +280,49 @@ class MainTests(unittest.TestCase):
 
     def test_other_cli_errors_are_not_retried(self):
         ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
-        ld.fail = (1, "boom")
+        ld.fail_evaluate = (1, "boom")
         sleeps = []
         code, out = self.run_main(self.config(2), ld, sleeps=sleeps)
         self.assertEqual(code, 66)
-        self.assertEqual([s for s in sleeps if s], [])
+        self.assertEqual(ld.evaluations, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_rate_limit_reported_only_by_status_number_or_phrase_is_retried(self):
+        for body in ("HTTP status 429", "Too Many Requests"):
+            ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+            ld.rate_limited_evaluations = {1}
+            ld.rate_limit_body = body
+            sleeps = []
+            cfg = self.config(1)
+            cfg["contexts"]["min_call_interval_seconds"] = 0
+            code, out = self.run_main(cfg, ld, sleeps=sleeps)
+            self.assertEqual(code, 0, body)
+            self.assertEqual(sleeps, [2], body)
+
+    def test_retry_after_hint_is_capped(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+        ld.rate_limited_evaluations = {1}
+        ld.rate_limit_body = "rate_limited Retry-After: 500"
+        sleeps = []
+        cfg = self.config(1)
+        cfg["contexts"]["min_call_interval_seconds"] = 0
+        code, out = self.run_main(cfg, ld, sleeps=sleeps)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sleeps, [ld_served.MAX_RETRY_AFTER_SECONDS])
+
+    def test_retry_after_hints_exhaust_the_total_backoff_budget(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+        ld.rate_limited_evaluations = set(range(1, 100))
+        ld.rate_limit_body = "rate_limited Retry-After: 500"
+        sleeps = []
+        cfg = self.config(2)
+        cfg["contexts"]["min_call_interval_seconds"] = 0
+        code, out = self.run_main(cfg, ld, sleeps=sleeps)
+        self.assertEqual(code, 66)
+        self.assertFalse(out["complete"])
+        self.assertEqual(sleeps, [30, 30])
+        self.assertLessEqual(sum(sleeps), ld_served.MAX_TOTAL_BACKOFF_SECONDS)
+        self.assertEqual(out["internal"], [])
 
     def test_sample_override_limits_contexts(self):
         ld = fakes.FakeLd(self.flag(), evaluator=evaluator(2))

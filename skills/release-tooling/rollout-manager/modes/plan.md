@@ -79,8 +79,10 @@ From the volume, write down in the plan:
   `--environment` not listed there.
 - **Validate the whole config first:**
   `rollout_state.py validate-config --folder <folder>`. Exit 64 lists
-  every problem (missing keys, placeholder values, malformed gates, a gate
-  account that `newrelic.accounts` does not define). Fix them all before
+  every problem (missing keys, placeholder values such as `<identifier>`
+  markers, `REPLACE`/`TODO`/`CHANGEME`, `example-` prefixes and all-zero ids,
+  malformed gates, a gate account that `newrelic.accounts` does not
+  define). Fix them all before
   running any gate.
 - **Run every gate query once now,** over yesterday, to check that it parses
   and returns the shape its source kind expects. A gate that has never run

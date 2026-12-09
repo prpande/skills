@@ -41,6 +41,15 @@ def flip_time(state):
     return state["steps"][-1]["at"] if state.get("steps") else None
 
 
+def watched_from(state):
+    """When this rung's evidence starts counting: the flip, or plan approval on an adopted rung; None before any step."""
+    flip = flip_time(state)
+    approved_at = (state.get("plan") or {}).get("approved_at")
+    if flip is not None and state["steps"][-1]["how"] == "adopted" and approved_at:
+        return max(flip, approved_at)
+    return flip
+
+
 def step_at(state, t):
     """The percentage in force at time t, or None before the first step."""
     pct = None
@@ -234,6 +243,8 @@ def cmd_record_check(paths, state, args, now, env):
         raise Refused("a session verdict needs --reason")
     if args.verdict in ("thin", "short") and args.session_verdict == "clean":
         raise Refused(f"a {args.verdict} result is never clean")
+    if args.verdict == "thin" and args.session_verdict == "short":
+        raise Refused("a thin result is never short")
     check = {"start": args.start, "end": args.end, "verdict": args.verdict,
              "session_verdict": args.session_verdict, "reason": args.reason, "report": args.report}
     state["checks"].append(check)
@@ -250,14 +261,20 @@ def cmd_record_check(paths, state, args, now, env):
 def cmd_record_pooled(paths, state, args, now, env):
     _need_span(args, now)
     _need_verdict(args.verdict)
-    flip = flip_time(state)
-    if flip is None or args.start < flip:
-        raise Refused("a pooled check starts at or after the current step's flip")
+    flip, watched = flip_time(state), watched_from(state)
+    if flip is None or not flip <= args.start <= watched:
+        raise Refused("a pooled check starts between the current step's flip and the point its evidence "
+                      "starts counting (the flip, or plan approval on an adopted step)")
+    current = [p for p in state.get("pooled", []) if flip <= p["start"] <= watched]
+    if current and args.end <= max(p["end"] for p in current):
+        raise Refused("a pooled check must end after the newest pooled check for this step")
     record = {"start": args.start, "end": args.end, "verdict": args.verdict, "report": args.report,
               "recorded_at": now}
     state.setdefault("pooled", []).append(record)
-    if args.verdict in ("trip", "hard"):
-        _open_trip(state, now, args.verdict, _span_summary("pooled check", args))
+    severity = {"trip": 1, "hard": 2}
+    opened = [severity[t["kind"]] for t in state["trips"] if t.get("source") == "pooled" and t["opened_at"] >= flip]
+    if severity.get(args.verdict, 0) > max(opened, default=0):
+        _open_trip(state, now, args.verdict, _span_summary("pooled check", args), source="pooled")
     return {"recorded": record, "open_trips": open_trips(state)}
 
 
@@ -281,9 +298,9 @@ def cmd_adopt_baseline(paths, state, args, now, env):
     return {"flag_version": args.version, "flag_weights": state["flag_weights"]}
 
 
-def _open_trip(state, now, kind, summary):
+def _open_trip(state, now, kind, summary, source=None):
     trip = {"id": f"t{len(state['trips']) + 1}", "opened_at": now, "kind": kind, "summary": summary,
-            "resolved_at": None, "resolution": None}
+            "resolved_at": None, "resolution": None, **({"source": source} if source else {})}
     state["trips"].append(trip)
     return trip
 
@@ -338,7 +355,10 @@ def cmd_finish(paths, state, args, now, env):
 GATE_ROLES = ("errors", "wrong_host", "latency", "volume", "cohort", "extra")
 SOURCE_KINDS = ("aggregate", "facet", "raw")
 QUERY_PLACEHOLDERS = ("since", "until", "sites", "exclusions")
-PLACEHOLDER_VALUE = re.compile(r"<[^<>\s][^<>]*>|\b(?:REPLACE\w*|TODO|CHANGEME)\b|^example-|^0{5,}$")
+TOP_LEVEL_KEYS = ("schema_version", "flag", "ladder", "cadence", "contexts", "newrelic", "gates", "hard",
+                  "exclusions", "flag_off_grant", "rollback_lag_measured", "hold_at_100_days")
+STRING_LITERAL = re.compile(r"'(?:[^'\\]|\\.)*'")
+PLACEHOLDER_VALUE = re.compile(r"<[A-Za-z][\w.-]*>|\b(?:REPLACE\w*|TODO|CHANGEME)\b|^example-|^0{5,}$")
 
 
 def _is_number(value):
@@ -360,7 +380,8 @@ class _Problems:
         if not _is_text(container.get(key)):
             self.add(path, "needs a non-empty string")
 
-    def number(self, container, key, path, *, required=False, minimum=None, above=None, maximum=None):
+    def number(self, container, key, path, *, required=False, minimum=None, above=None, maximum=None,
+               integer=False):
         if key not in container:
             if required:
                 self.add(path, "is required")
@@ -368,6 +389,8 @@ class _Problems:
         value = container[key]
         if not _is_number(value):
             self.add(path, f"must be a number, got {value!r}")
+        elif integer and not isinstance(value, int):
+            self.add(path, f"must be an integer, got {value!r}")
         elif ((minimum is not None and value < minimum) or (above is not None and value <= above)
               or (maximum is not None and value > maximum)):
             self.add(path, f"is out of range: {value!r}")
@@ -415,6 +438,13 @@ def _check_flag(config, out):
     out.number(flag, "version_ceiling", "flag.version_ceiling", above=0, maximum=1)
 
 
+def _is_percentage_key(key):
+    try:
+        return 0 < float(key) <= 100 and key == f"{float(key):g}"
+    except ValueError:
+        return False
+
+
 def _check_ladder(config, out):
     ladder = out.mapping(config, "ladder", "ladder")
     if ladder is None:
@@ -424,20 +454,24 @@ def _check_ladder(config, out):
                               or steps != sorted(set(steps))):
         out.add("ladder.steps", "must be a non-empty, strictly ascending list of percentages above 0 up to 100")
     dwell = out.mapping(ladder, "dwell_hours", "ladder.dwell_hours")
-    known = {f"{s:g}" for s in steps or [] if _is_number(s)}
     for key, hours in (dwell or {}).items():
         path = f"ladder.dwell_hours.{key}"
-        if known and key not in known:
-            out.add(path, "is not a step in ladder.steps")
+        if not _is_percentage_key(key):
+            out.add(path, "must be a percentage above 0 up to 100, written as policy reads it (37, 12.5)")
         elif not _is_number(hours) or hours <= 0:
             out.add(path, f"must be hours above 0, got {hours!r}")
     out.number(ladder, "auto_ceiling", "ladder.auto_ceiling", minimum=0)
-    try:
-        rm_common.parse_window(ladder.get("step_window_utc"))
-    except rm_common.UsageError as error:
-        out.add("ladder.step_window_utc", str(error))
+    window = ladder.get("step_window_utc")
+    if not isinstance(window, str):
+        out.add("ladder.step_window_utc", f"must be a string HH:MM-HH:MM, got {window!r}")
+    else:
+        try:
+            rm_common.parse_window(window)
+        except rm_common.UsageError as error:
+            out.add("ladder.step_window_utc", str(error))
     days = ladder.get("step_days")
-    if not isinstance(days, list) or not days or not set(days) <= set(rm_common.WEEKDAYS):
+    if (not isinstance(days, list) or not days or not all(isinstance(d, str) for d in days)
+            or not set(days) <= set(rm_common.WEEKDAYS)):
         out.add("ladder.step_days", f"must be a non-empty list drawn from {rm_common.WEEKDAYS}")
 
 
@@ -446,6 +480,7 @@ def _check_cadence(config, out):
     if bands is None:
         return
     top = 0
+    previous = None
     for i, band in enumerate(bands):
         path = f"cadence[{i}]"
         if not isinstance(band, dict):
@@ -454,8 +489,12 @@ def _check_cadence(config, out):
         out.number(band, "max_pct", f"{path}.max_pct", required=True, above=0)
         out.number(band, "hours", f"{path}.hours", required=True, above=0)
         if _is_number(band.get("max_pct")):
+            if previous is not None and band["max_pct"] <= previous:
+                out.add(f"{path}.max_pct", f"must be above the previous band's max_pct {previous:g}")
+            previous = band["max_pct"]
             top = max(top, band["max_pct"])
-    steps = (config.get("ladder") or {}).get("steps")
+    ladder = config.get("ladder")
+    steps = ladder.get("steps") if isinstance(ladder, dict) else None
     reach = max((s for s in steps if _is_number(s)), default=100) if isinstance(steps, list) else 100
     if not bands or top < reach:
         out.add("cadence", f"no band covers up to {reach:g}%")
@@ -479,13 +518,18 @@ def _check_query(path, query, out, *, sites_allowed=False):
         nr_gate.render(query, 0, 1, sites=["x"])
     except rm_common.UsageError as error:
         out.add(path, str(error))
-    for name in sorted(set(re.findall(r"\{(\w+)\}", query)) - set(QUERY_PLACEHOLDERS)):
+    outside_literals = STRING_LITERAL.sub("''", query)
+    for name in sorted(set(re.findall(r"\{(\w+)\}", outside_literals)) - set(QUERY_PLACEHOLDERS)):
         out.add(f"{path}.placeholder", f"unknown placeholder {{{name}}}")
     if "{sites}" in query and not sites_allowed:
-        out.add(f"{path}.sites", "{sites} is only allowed in raw sources")
+        out.add(f"{path}.sites", "{sites} is only allowed in the baseline query of a max_ratio_vs_baseline gate")
 
 
-def _check_source(path, src, out, *, needs_n=False):
+def _alias_pattern(alias):
+    return rf"(?i:\bAS)\s+{alias}(?!\w)"
+
+
+def _check_source(path, src, out, *, needs_n=False, sites_allowed=False):
     if not isinstance(src, dict):
         out.add(path, "must be an object")
         return
@@ -493,22 +537,21 @@ def _check_source(path, src, out, *, needs_n=False):
     if kind not in SOURCE_KINDS:
         out.add(f"{path}.kind", f"must be one of {SOURCE_KINDS}, got {kind!r}")
     query = src.get("query")
-    _check_query(f"{path}.query", query, out, sites_allowed=kind == "raw")
+    _check_query(f"{path}.query", query, out, sites_allowed=sites_allowed and kind == "raw")
     if kind == "raw":
         if not _is_text(src.get("value_field")):
             out.add(f"{path}.value_field", "needs a non-empty string")
-        try:
-            nr_gate.stat([1], src.get("stat", "count"))
-        except rm_common.UsageError as error:
-            out.add(f"{path}.stat", str(error))
-        if _is_text(query):
+        stat_name = src.get("stat", "count")
+        if not isinstance(stat_name, str):
+            out.add(f"{path}.stat", f"must be a string, got {stat_name!r}")
+        else:
             try:
-                nr_gate.validate_config({"gates": [{"source": src}]})
+                nr_gate.stat([1], stat_name)
             except rm_common.UsageError as error:
-                out.add(f"{path}.query.limit", str(error))
+                out.add(f"{path}.stat", str(error))
     elif kind in ("aggregate", "facet") and _is_text(query):
         for alias in ("value", "n") if needs_n else ("value",):
-            if not re.search(rf"\bAS\s+{alias}\b", query, re.I):
+            if not re.search(_alias_pattern(alias), query):
                 out.add(f"{path}.query.alias", f"must alias a column AS {alias}")
 
 
@@ -522,24 +565,35 @@ def _check_gate(i, gate, config, accounts, out):
     if role not in GATE_ROLES:
         out.add(f"{path}.role", f"must be one of {GATE_ROLES}, got {role!r}")
     account = gate.get("account", "main")
-    if account not in accounts:
+    if not isinstance(account, str) or account not in accounts:
         out.add(f"{path}.account", f"{account!r} is not a key of newrelic.accounts")
     out.number(gate, "min_n", f"{path}.min_n", minimum=0)
     rule = gate.get("rule")
     judged = role not in ("errors", "wrong_host")
-    if (judged or rule is not None) and rule not in nr_gate.RULES:
+    if (judged or rule is not None) and (not isinstance(rule, str) or rule not in nr_gate.RULES):
         out.add(f"{path}.rule", f"must be one of {nr_gate.RULES}, got {rule!r}")
-    out.number(gate, "threshold", f"{path}.threshold", minimum=0)
+        rule = None
+    out.number(gate, "threshold", f"{path}.threshold", minimum=0,
+               maximum=1 if rule in nr_gate.SHARE_RULES else None)
     if judged and "threshold" not in gate:
         if rule not in nr_gate.SHARE_RULES:
             out.add(f"{path}.threshold", "is required")
         elif not _is_number(gate.get("threshold_factor")):
             out.add(f"{path}.threshold_factor", "needs threshold or threshold_factor")
-    needs_n = role == "wrong_host" or rule == "max_rate" or rule in nr_gate.SHARE_RULES
+    min_n = gate.get("min_n")
+    wants_n = _is_number(min_n) and min_n > 0
+    needs_n = (role == "wrong_host" or rule == "max_rate" or rule in nr_gate.SHARE_RULES
+               or (wants_n and role != "errors"))
     source = out.mapping(gate, "source", f"{path}.source")
     if source is not None:
         _check_source(f"{path}.source", source, out, needs_n=needs_n)
+        if "sites_field" in source and source.get("kind") != "raw":
+            out.add(f"{path}.source.sites_field", "is only read from a raw source")
     if role == "errors":
+        if source is not None and source.get("kind") in SOURCE_KINDS and source["kind"] != "facet":
+            out.add(f"{path}.source.kind", "an errors gate needs a facet source so sites can be counted")
+        if source is not None and _is_text(source.get("query")) and not re.search(r"\bFACET\b", source["query"], re.I):
+            out.add(f"{path}.source.query.facet", "an errors gate query needs a FACET clause on the site")
         n_source = out.mapping(gate, "n_source", f"{path}.n_source")
         if n_source is not None:
             _check_source(f"{path}.n_source", n_source, out)
@@ -549,7 +603,8 @@ def _check_gate(i, gate, config, accounts, out):
     if other:
         side = out.mapping(gate, other, f"{path}.{other}")
         if side is not None:
-            _check_source(f"{path}.{other}", side, out)
+            _check_source(f"{path}.{other}", side, out, needs_n=wants_n,
+                          sites_allowed=rule == "max_ratio_vs_baseline")
             if other == "baseline":
                 out.number(side, "offset_hours", f"{path}.baseline.offset_hours", above=0)
             if "{sites}" in str(side.get("query")) and not _is_text((source or {}).get("sites_field")):
@@ -565,7 +620,11 @@ def _check_contexts(config, accounts, out):
     targets = out.listing(contexts, "internal_targets", "contexts.internal_targets")
     if targets is not None and not all(_is_text(t) for t in targets):
         out.add("contexts.internal_targets", "must hold non-empty strings")
-    out.number(contexts, "sample_size", "contexts.sample_size", above=0)
+    out.number(contexts, "sample_size", "contexts.sample_size", above=0, integer=True)
+    out.number(contexts, "min_call_interval_seconds", "contexts.min_call_interval_seconds", minimum=0)
+    attributes = out.listing(contexts, "segment_attributes", "contexts.segment_attributes")
+    if attributes is not None and not all(_is_text(a) for a in attributes):
+        out.add("contexts.segment_attributes", "must hold non-empty strings")
     sample = out.mapping(contexts, "sample", "contexts.sample")
     if sample is None:
         return
@@ -576,7 +635,8 @@ def _check_contexts(config, accounts, out):
     else:
         _check_query("contexts.sample.nrql", sample["nrql"], out)
         out.text(sample, "key_field", "contexts.sample.key_field")
-        if sample.get("account") not in accounts:
+        sample_account = sample.get("account")
+        if not isinstance(sample_account, str) or sample_account not in accounts:
             out.add("contexts.sample.account", f"{sample.get('account')!r} is not a key of newrelic.accounts")
         out.mapping(sample, "attribute_fields", "contexts.sample.attribute_fields", required=False)
 
@@ -592,8 +652,28 @@ def _placeholder_paths(node, path=""):
         yield path, node
 
 
+def _check_raw_limits(gates, out):
+    for i, gate in enumerate(gates):
+        if not isinstance(gate, dict):
+            continue
+        for key in nr_gate.SOURCE_KEYS:
+            src = gate.get(key)
+            if isinstance(src, dict) and src.get("kind") == "raw" and _is_text(src.get("query")):
+                try:
+                    nr_gate.require_limit_max(src["query"])
+                except rm_common.UsageError as error:
+                    out.add(f"gates[{i}].{key}.query.limit", str(error))
+
+
 def config_problems(config, *, allow_placeholders=False):
     """Problems in a parsed config.json as [{path, problem}]; empty when the scripts can read it."""
+    try:
+        return _config_problems(config, allow_placeholders)
+    except Exception as error:
+        return [{"path": "", "problem": f"{type(error).__name__}: {error}"}]
+
+
+def _config_problems(config, allow_placeholders):
     out = _Problems()
     if config.get("schema_version") != rm_common.SCHEMA_VERSION:
         out.add("schema_version", f"is {config.get('schema_version')!r}; this skill reads {rm_common.SCHEMA_VERSION}")
@@ -614,10 +694,12 @@ def config_problems(config, *, allow_placeholders=False):
     gates = out.listing(config, "gates", "gates", required=True)
     for i, gate in enumerate(gates or []):
         _check_gate(i, gate, config, accounts, out)
+    _check_raw_limits(gates or [], out)
     hard = out.mapping(config, "hard", "hard")
     if hard is not None:
-        for key in ("min_sites", "max_rate_pct", "wrong_host_share"):
-            out.number(hard, key, f"hard.{key}", required=True, minimum=0)
+        out.number(hard, "min_sites", "hard.min_sites", required=True, minimum=1, integer=True)
+        out.number(hard, "max_rate_pct", "hard.max_rate_pct", required=True, minimum=0)
+        out.number(hard, "wrong_host_share", "hard.wrong_host_share", required=True, above=0, maximum=1)
         out.number(hard, "min_rows_for_rate", "hard.min_rows_for_rate", minimum=0)
     for i, entry in enumerate(out.listing(config, "exclusions", "exclusions") or []):
         for key in ("where", "reason"):
@@ -638,14 +720,19 @@ def cmd_validate_config(paths, args):
         config = rm_common.read_json(paths["config"])
     except FileNotFoundError:
         return [{"path": "config.json", "problem": f"not found: {paths['config']}"}]
-    except json.JSONDecodeError as error:
-        return [{"path": "config.json", "problem": f"is not valid JSON: {error}"}]
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        return [{"path": "config.json", "problem": f"is not valid UTF-8 JSON: {error}"}]
     if not isinstance(config, dict):
         return [{"path": "config.json", "problem": "must be a JSON object"}]
-    problems = config_problems(config, allow_placeholders=args.allow_placeholders)
+    wanted = None
     if args.only:
-        wanted = set(args.only.split(","))
-        problems = [p for p in problems if re.split(r"[.\[]", p["path"], maxsplit=1)[0] in wanted]
+        wanted = {name.strip() for name in args.only.split(",")}
+        unknown = sorted(wanted - set(TOP_LEVEL_KEYS))
+        if unknown:
+            raise rm_common.UsageError(f"--only names unknown top-level keys {unknown}; known: {list(TOP_LEVEL_KEYS)}")
+    problems = config_problems(config, allow_placeholders=args.allow_placeholders)
+    if wanted is not None:
+        problems = [p for p in problems if not p["path"] or re.split(r"[.\[]", p["path"], maxsplit=1)[0] in wanted]
     return problems
 
 
@@ -693,7 +780,11 @@ def main(argv=None, *, now=rm_common.now_ms, env=os.environ):
     args = _parser().parse_args(argv)
     paths = rm_common.folder_paths(args.folder)
     if args.cmd == "validate-config":
-        problems = cmd_validate_config(paths, args)
+        try:
+            problems = cmd_validate_config(paths, args)
+        except rm_common.UsageError as error:
+            print(str(error), file=sys.stderr)
+            return 64
         rm_common.emit(problems, f"validate-config: {len(problems)} problem(s)" if problems else "validate-config: ok")
         return 64 if problems else 0
     try:

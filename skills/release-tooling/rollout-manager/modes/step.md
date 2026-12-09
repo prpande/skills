@@ -50,11 +50,11 @@ it exits 1.
      until the user decides. The snapshot in `ld-snapshots/` shows the flag
      as it was before.
 4. Run `ld_served.py --config <f>/config.json`.
-   - **0:** served values are as expected. If `sample.detects_zero` is
-     false, the sample was too small to tell a step that serves nobody
-     from a correct one: report the served share as unconfirmed, and at the
-     next tick confirm that the flag-path query returned rows before
-     calling the step served.
+   - **0:** served values are as expected. If the sample saw zero hits,
+     `sample.detects_zero` is false and the step is above 0%, the sample
+     was too small to tell a step that serves nobody from a correct one:
+     report the served share as unconfirmed. The pooled check over the step
+     covers it, and a step with no flag-path rows is never clean.
    - **1:** at 0%, this includes a sampled context that individual or context
      targeting still serves the new path and that is not a listed internal
      context (contexts served by another unchanged rule are not counted). Report which contexts got what, open a trip with

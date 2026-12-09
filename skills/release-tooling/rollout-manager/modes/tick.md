@@ -63,14 +63,20 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
    9. Script `hard`: push a notification and report. If `off` ran under the
       grant, stop this rollout's tick.
 3. Once a step has had at least one full window:
-   - **Any check since the flip is `short`:** run `nr_gate.py` once over the
-     whole step, from the flip (from approval, for an adopted step) to the
-     last window end. Write `checks/pooled-<end epoch ms>.md`, then run
+   - **Any check since the flip is `short`:** run the pooled check only when
+     a window has ended since the newest pooled check for this step. Run
+     `nr_gate.py --config <f>/config.json --pooled --since <flip, or approval for an adopted step> --until <last window end> --step <current step>`.
+     Write `checks/pooled-<end epoch ms>.md`, then run
      `rollout_state.py record-pooled --folder <f> --start <s> --end <e> --verdict <script verdict> --report <path>`.
-     Exit 64: stop and report. Exit 66: skip it this tick. Exit 2 here
-     never runs `off.md`; it opens a trip, so push a notification and report.
-   - **Otherwise:** run the latency gates over the same span and report them
-     beside the per-interval values. This run is not recorded.
+     - Exit 64: stop and report.
+     - Exit 66: skip the pooled check this tick, and do not ask the user for
+       a go on `pooled_evidence` this tick. The next tick retries.
+     - Exit 1 or 2 opens a trip, unless a pooled check already opened one as bad or worse for this step, so
+       push a notification and report "RULE TRIPPED" (exit 1) or "HARD
+       FAILURE" (exit 2). Exit 2 here never runs `off.md`.
+   - **Otherwise:** run `nr_gate.py --pooled` over the same span and report
+     the latency gates' values from it beside the per-interval values. This
+     run is not recorded.
 4. A window never spans a step. `windows` closes the open one at the flip and
    judges it at the old step, then starts the new cadence at the flip.
 

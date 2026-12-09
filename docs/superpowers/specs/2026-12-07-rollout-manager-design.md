@@ -269,7 +269,14 @@ The scheduled pass. For each rollout this session holds the lease on:
    checked against the step in force. Record any window that cannot be
    checked (for example past New Relic retention) as uncovered.
 4. Write the check report. A trip or hard failure notifies the user
-   immediately (section 10); a hard failure under the grant goes to `off`.
+   immediately (section 10); a hard failure under the grant goes to `off`
+   when it comes from a window's own check.
+   When any check since the flip is `short` and a window has ended since the
+   newest pooled check, run the pooled check (`nr_gate.py --pooled` from the
+   flip, or from approval for an adopted step, to the last window end) and
+   record it with `record-pooled`. A pooled trip or hard opens a trip,
+   notifies the user and never runs `off`; exit 66 skips the pooled check
+   for this tick.
 5. Ask `policy.py` whether an automatic step is allowed now. If yes, run
    `step`. If the next step needs the user's go and its preconditions are
    met, ask for the go once, with evidence and the case against.
@@ -396,7 +403,7 @@ plan threshold (3% by default; cached flag values cause a little).
 | `clean` | every rule passed with enough data, no cap hit | 0 |
 | `trip` | a rule failed; report "RULE TRIPPED", the user decides | 1 |
 | `hard` | countable 500s at 2+ sites, or above 0.1% of flag-path rows in an interval with at least `hard.min_rows_for_rate` (1,000) flag-path rows, or the wrong-host backstop | 2 |
-| `thin` | a query capped, New Relic unavailable, or no gates; not clean, not a trip | 3 |
+| `thin` | a query capped, New Relic unavailable, a wrong-host result it cannot judge, or no gates; not clean, not a trip | 3 |
 | `short` | nothing failed, and a rule had fewer rows than `min_n`; the window counts as checked, and the step needs a clean pooled check (section 7) | 4 |
 | — | config or usage error | 64 |
 | — | newrelic CLI or account unavailable | 66 |
@@ -445,9 +452,10 @@ prints each condition and its value:
    the last check covering at least one full cadence interval is `clean`
    or `short`, and that check ended within the last two cadence intervals.
 8. Now is inside `step_window_utc` on a `step_days` day.
-9. When any check since the flip is `short`, a pooled check (`nr_gate.py`
-   over the whole step, recorded with `rollout_state.py record-pooled`)
-   that starts in the step and ends at or after the last full check is
+9. When any check since the flip is `short`, a pooled check (`nr_gate.py
+   --pooled` over the whole step, recorded with `rollout_state.py
+   record-pooled`) that starts at the flip (or at or before plan approval,
+   for an adopted rung) and ends at or after the last full check is
    `clean`. A pooled `trip` or `hard` opens a trip; it never runs a
    flag-off under the grant.
 
@@ -499,7 +507,8 @@ re-approves.
 ## 9. Flag-off grant
 
 Default in every plan, strikable per flag at approval: the skill runs
-`off` without waiting only on a `hard` verdict. The grant acts only while
+`off` without waiting only on a `hard` verdict from a window's own check; a
+pooled check's `hard` never runs it. The grant acts only while
 a session is ticking the rollout; `plan.md` says so in its own line. Latency, extras,
 cohort and one-site trips are report-only. Re-enabling needs the user's
 go. For `app` flags the plan states that a flag-off reaches devices only
@@ -509,7 +518,7 @@ which is a planned step that needs the user's go.
 
 ## 10. Reporting
 
-- Each check: a report file whose first line is `clean`, `thin`,
+- Each check: a report file whose first line is `clean`, `thin`, `short`,
   `RULE TRIPPED` or `HARD FAILURE`. It also has the window, the n per
   side, the numbers per rule, excluded 500s with reasons, uncovered
   windows and the queries as run.

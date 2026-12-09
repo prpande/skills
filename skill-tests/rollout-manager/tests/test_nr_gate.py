@@ -124,6 +124,27 @@ class RuleTests(unittest.TestCase):
         result, _ = evaluate(self.agg_gate("max_count", 0, min_n=50), self.agg(0, 4))
         self.assertEqual(result["result"], "short")
 
+    def test_min_n_without_source_n_is_usage_error(self):
+        with self.assertRaises(rm_common.UsageError):
+            evaluate(self.agg_gate("max_rate", 5, min_n=10), lambda q, s, u: [{"value": 1}])
+        other = {"kind": "aggregate", "query": AGG.replace("WHERE q", "WHERE c")}
+        gate = self.agg_gate("max_ratio_vs_control", 1.5, min_n=10, control=other)
+        with self.assertRaises(rm_common.UsageError):
+            evaluate(gate, lambda q, s, u: [{"value": 1, "n": 100}] if "WHERE q" in q else [{"value": 1}])
+
+    def test_min_n_source_with_no_rows_is_short_not_a_usage_error(self):
+        result, _ = evaluate(self.agg_gate("max_rate", 5, min_n=10), lambda q, s, u: [])
+        self.assertEqual(result["result"], "short")
+
+    def test_capped_count_above_threshold_fails_and_otherwise_is_thin(self):
+        query = "SELECT count(*) AS value FROM T FACET site LIMIT 3 SINCE {since} UNTIL {until}"
+        gate = {"name": "f", "role": "extra", "rule": "max_count", "threshold": 2, "account": "main",
+                "source": {"kind": "facet", "query": query}}
+        rows = lambda v: (lambda q, s, u: [{"facet": f"s{i}", "value": v} for i in range(3)])  # noqa: E731
+        self.assertEqual(evaluate(gate, rows(1))[0]["result"], "fail")
+        gate["threshold"] = 3
+        self.assertEqual(evaluate(gate, rows(1))[0]["result"], "thin")
+
     def test_ratio_rules(self):
         for rule, key in (("max_ratio_vs_control", "control"), ("max_ratio_vs_baseline", "baseline")):
             other = {"kind": "aggregate", "query": AGG.replace("WHERE q", "WHERE c"), "offset_hours": 168}
@@ -264,7 +285,7 @@ class HardTests(unittest.TestCase):
         self.assertIn("unknown", result["detail"])
 
     def test_denominator_rejected_without_hard_is_usage_error(self):
-        rows = self.rows({"s1": 1})
+        rows = self.rows({})
 
         def query_fn(query):
             if "WHERE flag" in query:
@@ -274,10 +295,92 @@ class HardTests(unittest.TestCase):
             nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn)
 
     def test_denominator_unavailable_without_hard_is_unavailable(self):
-        nr = fakes.FakeNr(self.rows({"s1": 1}))
+        nr = fakes.FakeNr(self.rows({}))
         nr.fail_on = "WHERE flag"
         with self.assertRaises(rm_common.Unavailable):
             nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn_from(nr))
+
+    def test_denominator_rejected_with_countable_errors_over_threshold_still_fails(self):
+        rows = self.rows({"s1": 1})
+
+        def query_fn(query):
+            if "WHERE flag" in query:
+                raise rm_common.UsageError("newrelic rejected the query")
+            return rows(query, T, T + H)
+        result = nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn)
+        self.assertEqual(result["result"], "fail")
+        self.assertFalse(result["hard"])
+        self.assertIsNone(result["n"])
+        self.assertIn("rejected", result["detail"])
+
+    def test_denominator_unavailable_with_countable_errors_over_threshold_still_fails(self):
+        nr = fakes.FakeNr(self.rows({"s1": 1}))
+        nr.fail_on = "WHERE flag"
+        result = nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn_from(nr))
+        self.assertEqual(result["result"], "fail")
+        self.assertFalse(result["hard"])
+        self.assertIsNone(result["n"])
+        self.assertIn("unavailable", result["detail"])
+
+    def test_errors_source_without_facet_is_usage_error(self):
+        def rows(q, s, u):
+            return [{"value": 3}] if "status = 500" in q else [{"value": 100000}]
+        with self.assertRaises(rm_common.UsageError):
+            evaluate(self.gate(), rows)
+
+    def pooled_evaluate(self, gate, rows, cfg=None):
+        nr = fakes.FakeNr(rows)
+        return nr_gate.evaluate(gate, T, T + H, step_pct=10, config=cfg or config(),
+                                query_fn=query_fn_from(nr), pooled=True)
+
+    def test_pooled_errors_ignore_summed_count_and_sites(self):
+        gate = dict(self.gate(), min_n=50)
+        result = self.pooled_evaluate(gate, self.rows({"site-a": 1, "site-b": 1}, total=60))
+        self.assertEqual(result["result"], "pass")
+        self.assertFalse(result["hard"])
+
+    def test_pooled_errors_rate_above_max_with_enough_rows_is_hard(self):
+        result = self.pooled_evaluate(self.gate(), self.rows({"s1": 2}, total=1000))
+        self.assertTrue(result["hard"])
+        self.assertEqual(result["result"], "fail")
+        result = self.pooled_evaluate(self.gate(), self.rows({"s1": 2}, total=999))
+        self.assertFalse(result["hard"])
+
+    def test_pooled_max_count_gate_is_not_judged(self):
+        gate = {"name": "c", "role": "extra", "rule": "max_count", "threshold": 0, "min_n": 0, "account": "main",
+                "source": {"kind": "aggregate", "query": AGG}}
+        result = self.pooled_evaluate(gate, lambda q, s, u: [{"value": 9, "n": 100}])
+        self.assertEqual(result["result"], "pass")
+        self.assertIn("per window", result["detail"])
+
+    def test_pooled_main_reports_pooled(self):
+        nr = fakes.FakeNr(lambda q, s, u: [{"value": 1, "n": 10}])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "config.json"
+            path.write_text(json.dumps(VerdictAndMainTests().two_gates()), encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = nr_gate.main(["--config", str(path), "--since", str(T), "--until", str(T + H),
+                                     "--step", "10", "--pooled"], run=fakes.routed(nr=nr),
+                                    which=lambda n: "newrelic")
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out.getvalue())["pooled"])
+
+    def test_pooled_baseline_before_retention_is_short_without_querying(self):
+        other = {"kind": "aggregate", "query": AGG.replace("WHERE q", "WHERE c"), "offset_hours": 240}
+        gate = {"name": "r", "role": "extra", "rule": "max_ratio_vs_baseline", "threshold": 1.5, "min_n": 10,
+                "account": "main", "source": {"kind": "aggregate", "query": AGG}, "baseline": other}
+        nr = fakes.FakeNr(lambda q, s, u: [{"value": 1, "n": 100}])
+        result = nr_gate.evaluate(gate, T, T + H, step_pct=10, config=config(), query_fn=query_fn_from(nr),
+                                  pooled=True, now_ms=T + H)
+        self.assertEqual(result["result"], "short")
+        self.assertIn("retention", result["detail"])
+        self.assertEqual(nr.calls, [])
+        wide = config()
+        wide["newrelic"]["retention_days"] = 30
+        result = nr_gate.evaluate(gate, T, T + H, step_pct=10, config=wide, query_fn=query_fn_from(nr),
+                                  pooled=True, now_ms=T + H)
+        self.assertEqual(result["result"], "pass")
 
     def exclusion_cfg(self):
         return config(exclusions=[{"where": "a = 1", "reason": "r", "evidence": "e"}])
@@ -375,6 +478,14 @@ class HardTests(unittest.TestCase):
         self.assertIn("host-a", result["detail"])
         self.assertIn("12 of 20", result["detail"])
 
+    def test_wrong_host_worst_comes_from_hosts_that_meet_min_n(self):
+        rows = [{"facet": "host-x", "value": 4, "n": 4}, {"facet": "host-a", "value": 12, "n": 20}]
+        result, _ = evaluate(self.WRONG_HOST_GATE, lambda q, s, u: rows)
+        self.assertTrue(result["hard"])
+        self.assertEqual(result["value"], 0.6)
+        self.assertEqual(result["n"], 20)
+        self.assertTrue(result["detail"].startswith("worst host host-a"))
+
     def test_wrong_host_empty_reports_no_hosts(self):
         result, _ = evaluate(self.WRONG_HOST_GATE, lambda q, s, u: [])
         self.assertEqual(result["hosts"], [])
@@ -383,10 +494,7 @@ class HardTests(unittest.TestCase):
         self.assertTrue(result["detail"])
 
     def test_wrong_host_capped_or_empty_is_thin_and_missing_n_is_usage_error(self):
-        gate = {"name": "host", "role": "wrong_host", "min_n": 20, "account": "main",
-                "source": {"kind": "facet",
-                           "query": "SELECT filter(count(*), WHERE bad) AS value, count(*) AS n FROM T "
-                                    "FACET host LIMIT 50 SINCE {since} UNTIL {until}"}}
+        gate = self.WRONG_HOST_GATE
         healthy = lambda q, s, u: [{"facet": f"h{i}", "value": 0, "n": 100} for i in range(50)]  # noqa: E731
         result, _ = evaluate(gate, healthy)
         self.assertEqual(result["result"], "thin")

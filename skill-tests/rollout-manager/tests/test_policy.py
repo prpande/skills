@@ -172,6 +172,17 @@ class PolicyTests(unittest.TestCase):
                                  now_ms=NOW, live_version=7)
         self.assertTrue(decision["allowed"], decision)
 
+    def test_pooled_check_starting_at_approval_counts_on_an_adopted_step(self):
+        def adopted(state):
+            state["steps"] = [{"from": None, "to": 10, "version": 7, "at": FLIP - 20 * 24 * H,
+                               "how": "adopted", "quote": "take over"}]
+            state["uncovered"] = [{"start": FLIP - 20 * 24 * H, "end": FLIP, "why": "past retention"}]
+            state["plan"]["approved_at"] = FLIP
+            self.all_short(self.pooled_record(start=FLIP))(state)
+
+        decision = policy.decide(self.make(state_change=adopted), now_ms=NOW, live_version=7)
+        self.assertNotIn("pooled_evidence", self.failing(decision))
+
     def test_pooled_check_that_is_short_stale_or_from_another_step_does_not_count(self):
         cases = {"short": self.pooled_record(verdict="short"),
                  "trip": self.pooled_record(verdict="trip"),

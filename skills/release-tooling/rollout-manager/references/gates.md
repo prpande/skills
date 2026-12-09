@@ -25,11 +25,15 @@ parts and writes what it decided into the check report.
      code feeds that rule, 4xx included, so a 4xx code in the query can
      switch the flag off under the grant. List only 4xx codes the change
      could cause that never occur in ordinary traffic. Any count above
-     the gate's `threshold` (0 by default) gives a trip, at any volume. With
+     the gate's `threshold` (0 by default) gives a trip, at any volume, even
+     when the count query is capped. With
      no such count, fewer flag-path rows than `min_n`, or none at all
      (`n_source` empty or 0), give `short`.
      Errors at 2+ sites give `hard` even when the `n_source` query is
      unavailable or rejected; the total and rate are then reported as unknown.
+     A count above the threshold fails the gate in that case too, with the
+     rate unknown. An errors row with a value above 0 and no `facet` exits 64,
+     and so does a `min_n` above 0 with no `n` column.
      Likewise, once `hard` is established, an exclusion-count query that is
      unavailable or rejected does not undo it; that exclusion is listed with
      a null count and its own error.
@@ -112,7 +116,9 @@ approves. Record every created id, then read each one back.
 
 - Set `"ranking": true` on a facet source when only the top rows matter.
   Without it, a facet that returns exactly its `LIMIT` rows (10 when no
-  LIMIT, 5,000 for MAX) is capped, and the gate's result is `thin`.
+  LIMIT, 5,000 for MAX) is capped, and the gate's result is `thin`. A capped
+  `max_count` or errors count already above its threshold fails instead:
+  the rows seen are enough to trip it.
 - `baseline` takes `offset_hours` (168 = one week).
 
 ### Placeholders
@@ -127,7 +133,8 @@ approves. Record every created id, then read each one back.
 
 - Below `min_n` on either side, or with no rows, the result is `short`: too
   few rows to judge this window, and nothing failed in it.
-- A `max_count` value above its threshold fails at any n.
+- A `max_count` value above its threshold fails at any n, even when its
+  query is capped.
 - `max_rate` is `value / n × per`; `per` defaults to 1000.
 - `min_share` and `max_share` compare `value / n` with `threshold`, or with
   `threshold_factor × step/100 × version_ceiling`.
@@ -152,19 +159,36 @@ The session can disagree with a script verdict only by recording a
 whatever the session verdict says, so the next step still needs the user's
 go. To stop a cause tripping again, add an exclusion to the config, which
 needs re-approval. The session never records `clean` over `thin` or
-`short`, and `rollout_state.py` refuses it.
+`short`, nor `short` over `thin`, and `rollout_state.py` refuses both.
 
 ## Pooled check
 
 A low-volume step has `short` windows. Before an automatic step after one,
-`policy.py` needs a clean pooled check: `nr_gate.py` over the whole step,
-from the flip (from approval, for an adopted step) to the last window's
-end, recorded with `rollout_state.py record-pooled`. The newest pooled
-check that starts in that range decides, and it must end at or after the
-last full window. A pooled `short` means the step still lacks rows, so it
-waits for the user's go. A pooled `trip` or `hard` opens a trip. A pooled
-`hard` never runs a flag-off under the grant; only a window's own check
-does.
+`policy.py` needs a clean pooled check: `nr_gate.py --pooled` over the whole
+step, from the flip (at or before plan approval, for an adopted step) to the
+last window's end, recorded with `rollout_state.py record-pooled`. The newest
+pooled check that starts in that range decides, and it must end at or after
+the last full window. A pooled `short` means the step still lacks rows, so it
+waits for the user's go. A pooled `trip` or `hard` opens a trip, unless a
+pooled check already opened one as bad or worse for the step, open or
+resolved: the same evidence stays in every later pooled span, and the step
+waits for the user's go either way. A pooled `hard` never runs a
+flag-off under the grant; only a window's own check does.
+
+`--pooled` changes how gates are judged:
+- Errors gates judge only the rate prong: `hard` when the count over the
+  total is above `hard.max_rate_pct` with a total of at least
+  `hard.min_rows_for_rate`. The site-count prong is not judged.
+- `max_count` gates pass with "counts are judged per window".
+- Other rules run as in a window.
+- A `max_ratio_vs_baseline` gate whose baseline window starts before
+  `newrelic.retention_days` is `short`.
+- The output carries `pooled: true`.
+
+`record-pooled` refuses a start outside the range from the current flip to
+the point the step's evidence starts counting (the flip, or plan approval for
+an adopted step), and an end that is not after the newest pooled check's end
+for this step.
 
 ## NRQL rules `nr_gate.py` enforces
 

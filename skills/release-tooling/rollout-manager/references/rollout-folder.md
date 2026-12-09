@@ -70,10 +70,10 @@ traffic never sends.
 | `flag_version`, `flag_weights` | `ld_step.py`, `adopt-baseline` | the last version the skill wrote or verified, and its moving-part weights |
 | `steps[]` | same | `{from, to, version, at, how, quote}`; `how` is `init`, `auto`, `go`, `off` or `adopted` |
 | `checks[]` | `record-check` | `{start, end, verdict, session_verdict, reason, report}` |
-| `pooled[]` | `record-pooled` | `{start, end, verdict, report, recorded_at}`: checks over a whole step, needed after `short` windows |
+| `pooled[]` | `record-pooled` | `{start, end, verdict, report, recorded_at}`: checks over a whole step, needed after `short` windows; each starts between the flip and the point its evidence starts counting (the flip, or plan approval for an adopted step) and ends after the previous one |
 | `uncovered[]` | `windows`, `record-uncovered` | `{start, end, why}` |
 | `last_end` | same | end of the last window checked or written off |
-| `trips[]` | `record-check`, `record-pooled`, `open-trip` | `{id, opened_at, kind, summary, resolved_at, resolution}` |
+| `trips[]` | `record-check`, `record-pooled`, `open-trip` | `{id, opened_at, kind, summary, resolved_at, resolution}`; a trip from a pooled check also carries `source: "pooled"` |
 | `lease` | `lease` | `{owner_name, owner_id, heartbeat_at}` |
 | `done` | `finish` | the rollout is over |
 
@@ -90,10 +90,10 @@ All take `--folder <dir>`.
 | `calibrate --quote ... --check-end <ms>` | accept the calibration check; it must start after approval |
 | `windows --now <ms>` | due windows from `last_end` as `[start, end, step]`, closed at every flip; records windows past retention as uncovered |
 | `record-check --start --end --verdict --report [--session-verdict --reason]` | record a check; the span must fit one cadence window and not cross a flip, so record one check per due window; a script trip or hard opens a trip, whatever the session verdict |
-| `record-pooled --start --end --verdict --report` | record a pooled check over the step; it starts at or after the current flip and may span many windows; a trip or hard opens a trip |
+| `record-pooled --start --end --verdict --report` | record a pooled check over the step; it starts between the current flip and the point its evidence starts counting (the flip, or plan approval for an adopted step), ends after the newest pooled check's end, and may span many windows; a trip or hard opens a trip (`source: "pooled"`) unless a pooled check already opened one as bad or worse for the step, open or resolved |
 | `record-uncovered --start --end --why` | a window that could not be checked |
 | `adopt-baseline --version --new <thousandths> --at <ms> [--quote]` | take over a live flag's state |
 | `open-trip --kind --summary` / `resolve-trip --id --resolution` | trips outside checks (e.g. an outside flag change) |
 | `lease claim\|refresh\|release --owner-name --owner-id --now [--go-quote]` | one session per rollout; `--now` ahead of the clock is refused |
 | `finish --quote` | done; release the lease; unregister |
-| `validate-config [--only <keys>] [--allow-placeholders]` | check `config.json` against what the scripts read; prints a JSON list of `{path, problem}` and exits 64 when it is not empty, 0 with `[]`. Needs no `state.json`. `--only schema_version,flag` limits the report to those top-level keys while the file is half-written; `--allow-placeholders` accepts `<...>`, `REPLACE`/`TODO`/`CHANGEME`, `example-` prefixes and all-zero account ids, which are otherwise problems |
+| `validate-config [--only <keys>] [--allow-placeholders]` | check `config.json` against what the scripts read; prints a JSON list of `{path, problem}` and exits 64 when it is not empty, 0 with `[]`. Needs no `state.json`. `--only schema_version,flag` limits the report to those top-level keys while the file is half-written; `--only schema_version,flag,contexts,newrelic` works the same for an adopted flag; names are stripped and an unknown name exits 64. `--allow-placeholders` accepts `<identifier>` markers (such as `<app-name>`), `REPLACE`/`TODO`/`CHANGEME`, `example-` prefixes and all-zero ids, which are otherwise problems |

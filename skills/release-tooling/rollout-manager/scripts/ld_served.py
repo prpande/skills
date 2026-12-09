@@ -1,7 +1,8 @@
 """Check what LaunchDarkly actually serves: internal, excluded and sampled ordinary contexts.
 
 Usage: ld_served.py --config <config.json> [--sample <n>]
-Exit 0 as the plan expects, 1 not, 64 config or usage error, 66 a CLI unavailable.
+Exit 0 as the plan expects, 1 not, 64 config or usage error, 66 a CLI unavailable or a run that
+LaunchDarkly kept rate limiting (partial JSON with "complete": false is printed).
 """
 import argparse
 import json
@@ -21,7 +22,7 @@ DEFAULT_CALL_INTERVAL_SECONDS = 1.0
 BACKOFF_SECONDS = (2, 4, 8, 16)
 MAX_RETRY_AFTER_SECONDS = 30
 MAX_TOTAL_BACKOFF_SECONDS = 60
-RATE_LIMITED = re.compile(r"rate_limited|429|too many requests", re.IGNORECASE)
+RATE_LIMITED = re.compile(r"rate_limited|\b429\b|too many requests", re.IGNORECASE)
 RETRY_AFTER = re.compile(r"retry-after\W{0,3}(\d+)", re.IGNORECASE)
 
 
@@ -103,6 +104,11 @@ def evaluate(config, context, *, run=subprocess.run, ldcli="ldcli", sleep=time.s
 def sees_zero_hits(n, pct):
     """True when a correct step would show no hits in n contexts less than 1% of the time."""
     return n > 0 and (1 - pct / 100) ** n <= ZERO_HIT_ODDS
+
+
+def zero_hits_unconfirmed(hits, n, pct):
+    """No sampled context hit the new path, and a correct step could also give none in this sample."""
+    return hits == 0 and pct > 0 and not sees_zero_hits(n, pct)
 
 
 def share_ok(hits, n, pct, z=3.0):
@@ -220,7 +226,7 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms, sle
         rm_common.emit(summary, f"INCOMPLETE, not a pass: {incomplete}; {len(internal)} internal, "
                                 f"{len(excluded)} excluded, {len(sampled)} sampled contexts evaluated")
         return 66
-    note = "" if pct <= 0 or sees_zero_hits(len(considered), pct) else "; too few contexts to tell zero hits from a correct step"
+    note = "; too few contexts to tell zero hits from a correct step" if zero_hits_unconfirmed(hits, len(considered), pct) else ""
     rm_common.emit(summary, f"{'as expected' if ok else 'NOT as expected'}: {hits}/{len(considered)} "
                             f"sampled contexts on the new path at {pct:g}%{note}"
                             + (f"; {len(strays)} sampled contexts outside the moving part still on the new path"

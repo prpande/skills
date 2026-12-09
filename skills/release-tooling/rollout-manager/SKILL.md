@@ -55,7 +55,7 @@ writing or reading any rollout file.
 |---|---|
 | Read the flag, the audit log and New Relic; run checks; write reports | Yes |
 | Step up to the plan's `auto_ceiling` (never above 50%) when `policy.py` exits 0 | Yes |
-| `off` on a `hard` verdict, when the plan keeps the flag-off grant | Yes, then report at once |
+| `off` on a `hard` verdict from a window's own check, when the plan keeps the flag-off grant (a pooled check's `hard` never runs it) | Yes, then report at once |
 | Step 0 (`ld_step.py init`), any step above 50%, any step after a trip | Needs the user's go |
 | Change a gate, threshold or exclusion after approval | Needs the user's go, then re-approval |
 | Turn the flag back on after `off` | Needs the user's go |

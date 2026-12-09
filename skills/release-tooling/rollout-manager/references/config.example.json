@@ -3,7 +3,7 @@
   "flag": {
     "project": "example-project",
     "environment": "production",
-    "key": "enable-new-orders-path",
+    "key": "<flag-key>",
     "kind": "backend",
     "new_path_variation": true,
     "test_environments": ["test"],
@@ -27,11 +27,11 @@
     {"max_pct": 100, "hours": 24}
   ],
   "contexts": {
-    "internal": [{"key": "internal-site-1", "attributes": {}}],
-    "internal_targets": ["internal-site-1"],
-    "excluded": [{"key": "excluded-site-1", "attributes": {}}],
+    "internal": [{"key": "<internal-site-key>", "attributes": {}}],
+    "internal_targets": ["<internal-site-key>"],
+    "excluded": [{"key": "<excluded-site-key>", "attributes": {}}],
     "sample": {
-      "nrql": "SELECT siteId FROM Transaction WHERE appName = 'orders-api' SINCE {since} UNTIL {until} LIMIT MAX",
+      "nrql": "SELECT siteId FROM Transaction WHERE appName = '<app-name>' SINCE {since} UNTIL {until} LIMIT MAX",
       "account": "main",
       "key_field": "siteId",
       "attribute_fields": {}
@@ -49,11 +49,11 @@
       "account": "main",
       "source": {
         "kind": "facet",
-        "query": "SELECT count(*) AS value FROM Transaction WHERE appName = 'orders-api' AND newPath IS TRUE AND httpResponseCode IN ('401', '403', '404', '500') {exclusions} FACET siteId LIMIT MAX SINCE {since} UNTIL {until}"
+        "query": "SELECT count(*) AS value FROM Transaction WHERE appName = '<app-name>' AND newPath IS TRUE AND httpResponseCode IN ('401', '403', '404', '500') {exclusions} FACET siteId LIMIT MAX SINCE {since} UNTIL {until}"
       },
       "n_source": {
         "kind": "aggregate",
-        "query": "SELECT count(*) AS value FROM Transaction WHERE appName = 'orders-api' AND newPath IS TRUE SINCE {since} UNTIL {until}"
+        "query": "SELECT count(*) AS value FROM Transaction WHERE appName = '<app-name>' AND newPath IS TRUE SINCE {since} UNTIL {until}"
       }
     },
     {
@@ -63,7 +63,7 @@
       "account": "main",
       "source": {
         "kind": "facet",
-        "query": "SELECT filter(count(*), WHERE http.statusCode >= 500 OR http.statusCode IS NULL) AS value, count(*) AS n FROM Span WHERE appName = 'orders-api' AND category = 'http' AND server.address IN ('downstream-a.internal', 'downstream-b.internal') FACET server.address LIMIT 50 SINCE {since} UNTIL {until}"
+        "query": "SELECT filter(count(*), WHERE http.statusCode >= 500 OR http.statusCode IS NULL) AS value, count(*) AS n FROM Span WHERE appName = '<app-name>' AND category = 'http' AND server.address IN ('<host-a>', '<host-b>') FACET server.address LIMIT 50 SINCE {since} UNTIL {until}"
       }
     },
     {
@@ -75,14 +75,14 @@
       "account": "main",
       "source": {
         "kind": "raw",
-        "query": "SELECT duration, siteId FROM Transaction WHERE appName = 'orders-api' AND newPath IS TRUE SINCE {since} UNTIL {until} LIMIT MAX",
+        "query": "SELECT duration, siteId FROM Transaction WHERE appName = '<app-name>' AND newPath IS TRUE SINCE {since} UNTIL {until} LIMIT MAX",
         "value_field": "duration",
         "stat": "p95",
         "sites_field": "siteId"
       },
       "baseline": {
         "kind": "raw",
-        "query": "SELECT duration FROM Transaction WHERE appName = 'orders-api' AND siteId IN ({sites}) AND newPath IS NOT TRUE SINCE {since} UNTIL {until} LIMIT MAX",
+        "query": "SELECT duration FROM Transaction WHERE appName = '<app-name>' AND siteId IN ({sites}) AND newPath IS NOT TRUE SINCE {since} UNTIL {until} LIMIT MAX",
         "value_field": "duration",
         "stat": "p95",
         "offset_hours": 168
@@ -97,7 +97,7 @@
       "account": "main",
       "source": {
         "kind": "aggregate",
-        "query": "SELECT filter(count(*), WHERE newPath IS TRUE) AS value, count(*) AS n FROM Transaction WHERE appName = 'orders-api' SINCE {since} UNTIL {until}"
+        "query": "SELECT filter(count(*), WHERE newPath IS TRUE) AS value, count(*) AS n FROM Transaction WHERE appName = '<app-name>' SINCE {since} UNTIL {until}"
       }
     },
     {
@@ -109,7 +109,7 @@
       "account": "main",
       "source": {
         "kind": "aggregate",
-        "query": "SELECT filter(uniqueCount(siteId), WHERE newPath IS TRUE) AS value, uniqueCount(siteId) AS n FROM Transaction WHERE appName = 'orders-api' SINCE {since} UNTIL {until}"
+        "query": "SELECT filter(uniqueCount(siteId), WHERE newPath IS TRUE) AS value, uniqueCount(siteId) AS n FROM Transaction WHERE appName = '<app-name>' SINCE {since} UNTIL {until}"
       }
     }
   ],
