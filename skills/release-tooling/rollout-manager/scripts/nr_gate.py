@@ -244,9 +244,9 @@ def wrong_host_check(gate, since, until, *, config, query_fn):
                    f"vs threshold {share * 100:.3f}%")
     else:
         value, n, summary = None, None, "no host rows"
-    report = {"value": value, "threshold": share, "n": n, "hosts": hosts, "hard": False}
+    report = {"value": value, "threshold": share, "n": n, "hosts": hosts, "hard": bool(hard_hosts)}
     if hard_hosts:
-        return _result(gate, "fail", **{**report, "hard": True}, detail=f"{summary}; hosts failing: {hard_hosts}")
+        return _result(gate, "fail", **report, detail=f"{summary}; hosts failing: {hard_hosts}")
     if source["capped"] or not rows:
         return _result(gate, "thin", **report, detail=f"{summary}; host query empty or hit its facet limit")
     if over:

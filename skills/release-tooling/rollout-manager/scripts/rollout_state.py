@@ -13,8 +13,8 @@ Exit 0 ok, 1 refused, 64 config or usage error.
 """
 import argparse
 import datetime as dt
-import os
 import json
+import os
 import pathlib
 import re
 import sys
@@ -216,12 +216,20 @@ def _need_one_window(state, config, args):
         raise Refused("the span is longer than one cadence window; record one check per window")
 
 
+def _need_verdict(verdict):
+    if verdict not in VERDICTS:
+        raise rm_common.UsageError(f"verdict {verdict!r} is not one of {VERDICTS}")
+
+
+def _span_summary(label, args):
+    return f"{label} {rm_common.iso_z(args.start)} to {rm_common.iso_z(args.end)}: {args.verdict}"
+
+
 def cmd_record_check(paths, state, args, now, env):
     _need_span(args, now)
     _need_one_window(state, rm_common.load_doc(paths["config"], "config"), args)
     for verdict in filter(None, (args.verdict, args.session_verdict)):
-        if verdict not in VERDICTS:
-            raise rm_common.UsageError(f"verdict {verdict!r} is not one of {VERDICTS}")
+        _need_verdict(verdict)
     if args.session_verdict and not (args.reason or "").strip():
         raise Refused("a session verdict needs --reason")
     if args.verdict in ("thin", "short") and args.session_verdict == "clean":
@@ -232,7 +240,7 @@ def cmd_record_check(paths, state, args, now, env):
     state["last_end"] = max(state.get("last_end") or 0, args.end)
     kind = next((v for v in (args.verdict, args.session_verdict) if v in ("trip", "hard")), None)
     if kind:
-        summary = f"check {rm_common.iso_z(args.start)} to {rm_common.iso_z(args.end)}: {args.verdict}"
+        summary = _span_summary("check", args)
         if args.session_verdict:
             summary += f" (session verdict {args.session_verdict}: {args.reason})"
         _open_trip(state, now, kind, summary)
@@ -241,8 +249,7 @@ def cmd_record_check(paths, state, args, now, env):
 
 def cmd_record_pooled(paths, state, args, now, env):
     _need_span(args, now)
-    if args.verdict not in VERDICTS:
-        raise rm_common.UsageError(f"verdict {args.verdict!r} is not one of {VERDICTS}")
+    _need_verdict(args.verdict)
     flip = flip_time(state)
     if flip is None or args.start < flip:
         raise Refused("a pooled check starts at or after the current step's flip")
@@ -250,8 +257,7 @@ def cmd_record_pooled(paths, state, args, now, env):
               "recorded_at": now}
     state.setdefault("pooled", []).append(record)
     if args.verdict in ("trip", "hard"):
-        _open_trip(state, now, args.verdict,
-                   f"pooled check {rm_common.iso_z(args.start)} to {rm_common.iso_z(args.end)}: {args.verdict}")
+        _open_trip(state, now, args.verdict, _span_summary("pooled check", args))
     return {"recorded": record, "open_trips": open_trips(state)}
 
 
@@ -354,7 +360,7 @@ class _Problems:
         if not _is_text(container.get(key)):
             self.add(path, "needs a non-empty string")
 
-    def number(self, container, key, path, *, required=False, minimum=None, above=None):
+    def number(self, container, key, path, *, required=False, minimum=None, above=None, maximum=None):
         if key not in container:
             if required:
                 self.add(path, "is required")
@@ -362,7 +368,8 @@ class _Problems:
         value = container[key]
         if not _is_number(value):
             self.add(path, f"must be a number, got {value!r}")
-        elif (minimum is not None and value < minimum) or (above is not None and value <= above):
+        elif ((minimum is not None and value < minimum) or (above is not None and value <= above)
+              or (maximum is not None and value > maximum)):
             self.add(path, f"is out of range: {value!r}")
 
     def listing(self, container, key, path, *, required=False):
@@ -405,9 +412,7 @@ def _check_flag(config, out):
     envs = out.listing(flag, "test_environments", "flag.test_environments")
     if envs is not None and not all(_is_text(e) for e in envs):
         out.add("flag.test_environments", "must hold non-empty strings")
-    out.number(flag, "version_ceiling", "flag.version_ceiling", above=0)
-    if _is_number(flag.get("version_ceiling")) and flag["version_ceiling"] > 1:
-        out.add("flag.version_ceiling", f"is out of range: {flag['version_ceiling']!r}")
+    out.number(flag, "version_ceiling", "flag.version_ceiling", above=0, maximum=1)
 
 
 def _check_ladder(config, out):
@@ -610,10 +615,9 @@ def config_problems(config, *, allow_placeholders=False):
     for i, gate in enumerate(gates or []):
         _check_gate(i, gate, config, accounts, out)
     hard = out.mapping(config, "hard", "hard")
-    for key in ("min_sites", "max_rate_pct", "wrong_host_share"):
-        if hard is not None:
-            out.number(hard, key, f"hard.{key}", required=True, minimum=0)
     if hard is not None:
+        for key in ("min_sites", "max_rate_pct", "wrong_host_share"):
+            out.number(hard, key, f"hard.{key}", required=True, minimum=0)
         out.number(hard, "min_rows_for_rate", "hard.min_rows_for_rate", minimum=0)
     for i, entry in enumerate(out.listing(config, "exclusions", "exclusions") or []):
         for key in ("where", "reason"):

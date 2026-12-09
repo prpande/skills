@@ -69,7 +69,7 @@ def build_context(entry, config, needed):
 
 def _evaluate_instance(argv, run, sleep):
     waited = 0
-    for attempt in range(len(BACKOFF_SECONDS) + 1):
+    for attempt, backoff in enumerate((*BACKOFF_SECONDS, None), start=1):
         try:
             return rm_common.run_json(argv, run=run)
         except rm_common.CliError as error:
@@ -77,10 +77,9 @@ def _evaluate_instance(argv, run, sleep):
             if not RATE_LIMITED.search(text):
                 raise
             hinted = RETRY_AFTER.search(text)
-            wait = min(int(hinted.group(1)), MAX_RETRY_AFTER_SECONDS) if hinted else (
-                BACKOFF_SECONDS[attempt] if attempt < len(BACKOFF_SECONDS) else None)
-            if wait is None or waited + wait > MAX_TOTAL_BACKOFF_SECONDS or attempt == len(BACKOFF_SECONDS):
-                raise RateLimited(f"LaunchDarkly rate limited evaluate-instance after {attempt + 1} attempts") from None
+            wait = min(int(hinted.group(1)), MAX_RETRY_AFTER_SECONDS) if hinted else backoff
+            if backoff is None or waited + wait > MAX_TOTAL_BACKOFF_SECONDS:
+                raise RateLimited(f"LaunchDarkly rate limited evaluate-instance after {attempt} attempts") from None
             sleep(wait)
             waited += wait
 

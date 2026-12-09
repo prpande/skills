@@ -35,7 +35,7 @@ def _dwell_hours(config, pct):
 def _pooled_evidence(state, since_flip, flip, watched_from, last):
     if not any(rm_common.effective_verdict(c) == "short" for c in since_flip):
         return True, "every check since the flip had min_n"
-    pooled = [p for p in state.get("pooled", []) if flip is not None and flip <= p["start"] <= watched_from]
+    pooled = [p for p in state.get("pooled", []) if flip <= p["start"] <= watched_from]
     if not pooled:
         return False, "short checks since the flip and no pooled check over the step"
     newest = pooled[-1]
