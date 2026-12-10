@@ -30,7 +30,8 @@ report-only. Those never trigger `off` without the user's words.
 4. Once the write is verified, run
    `rollout_state.py open-trip --kind flag-off --summary "<reason>"` and push
    a notification, before any further check.
-5. Run `ld_served.py`. Ordinary contexts must now get the old path. Exit 1,
+5. Run `ld_served.py` with a 10-minute tool timeout (600000 ms); it stops
+   itself at 9 minutes. Ordinary contexts must now get the old path. Exit 1,
    64 or 66 is not a reason to skip step 4: report the contexts that got the
    new path or that the served values are unchecked, open a trip with
    `--kind served-mismatch` and push a notification. Then report in one

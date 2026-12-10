@@ -96,7 +96,7 @@ Quote it into the step record.
 |---|---|---|---|---|---|---|---|
 | `ld_state.py` | ok | — | — | — | — | config error | ldcli failed |
 | `ld_step.py` | verified | refused, nothing written | **flag may have changed (assert failed, not saved, or unknown): report now** | — | — | usage | ldcli failed |
-| `ld_served.py` | as expected | not as expected | — | — | — | config error | CLI failed, or rate limited past the retries (JSON still printed, `"complete": false`) |
+| `ld_served.py` | as expected | not as expected | — | — | — | config error | CLI failed, rate limited past the retries, or past its 9-minute limit (JSON still printed, `"complete": false`); run it with a 600000 ms tool timeout |
 | `nr_gate.py` | clean | trip | hard | thin | short | config error | newrelic failed |
 | `rollout_state.py` | ok | refused, or state locked by another process | — | — | — | usage, or `validate-config` found problems | — |
 | `policy.py` | step allowed | no automatic step (`tick.md` step 4 says what next) | — | — | — | config error | — |

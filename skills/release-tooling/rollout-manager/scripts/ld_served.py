@@ -1,8 +1,9 @@
 """Check what LaunchDarkly actually serves: internal, excluded and sampled ordinary contexts.
 
-Usage: ld_served.py --config <config.json> [--sample <n>]
-Exit 0 as the plan expects, 1 not, 64 config or usage error, 66 a CLI unavailable or a run that
-LaunchDarkly kept rate limiting (partial JSON with "complete": false is printed).
+Usage: ld_served.py --config <config.json> [--sample <n>] [--max-seconds <s>]
+Exit 0 as the plan expects, 1 not, 64 config or usage error, 66 a CLI unavailable, or a run that
+LaunchDarkly kept rate limiting or that reached its time limit (partial JSON with "complete": false
+is printed).
 """
 import argparse
 import json
@@ -22,12 +23,38 @@ DEFAULT_CALL_INTERVAL_SECONDS = 1.0
 BACKOFF_SECONDS = (2, 4, 8, 16)
 MAX_RETRY_AFTER_SECONDS = 30
 MAX_TOTAL_BACKOFF_SECONDS = 60
+DEFAULT_MAX_RUN_SECONDS = 540
+CALL_TIMEOUT_SECONDS = 120
 RATE_LIMITED = re.compile(r"rate_limited|\b429\b|too many requests", re.IGNORECASE)
 RETRY_AFTER = re.compile(r"retry-after\W{0,3}(\d+)", re.IGNORECASE)
 
 
-class RateLimited(Exception):
+class Incomplete(Exception):
     pass
+
+
+class RateLimited(Incomplete):
+    pass
+
+
+class OutOfTime(Incomplete):
+    pass
+
+
+class Deadline:
+    def __init__(self, seconds, clock):
+        self.seconds, self.clock = seconds, clock
+        self.at = clock() + seconds
+
+    def remaining(self):
+        return self.at - self.clock()
+
+    def out_of_time(self):
+        return OutOfTime(f"the run reached its time limit of {self.seconds:g} s")
+
+    def allow_wait(self, wait):
+        if wait >= self.remaining():
+            raise self.out_of_time()
 
 
 def clause_attributes(norm):
@@ -68,11 +95,24 @@ def build_context(entry, config, needed):
     return context
 
 
-def _evaluate_instance(argv, run, sleep):
+def _call(argv, run, deadline):
+    if deadline is None:
+        return rm_common.run_json(argv, run=run, timeout=CALL_TIMEOUT_SECONDS)
+    deadline.allow_wait(0)
+    timeout = min(CALL_TIMEOUT_SECONDS, deadline.remaining())
+    try:
+        return rm_common.run_json(argv, run=run, timeout=timeout)
+    except rm_common.TimedOut:
+        if timeout < CALL_TIMEOUT_SECONDS:
+            raise deadline.out_of_time() from None
+        raise
+
+
+def _evaluate_instance(argv, run, sleep, deadline=None):
     waited = 0
     for attempt, backoff in enumerate((*BACKOFF_SECONDS, None), start=1):
         try:
-            return rm_common.run_json(argv, run=run)
+            return _call(argv, run, deadline)
         except rm_common.CliError as error:
             text = f"{error} {error.stdout} {error.stderr}"
             if not RATE_LIMITED.search(text):
@@ -81,15 +121,17 @@ def _evaluate_instance(argv, run, sleep):
             wait = min(int(hinted.group(1)), MAX_RETRY_AFTER_SECONDS) if hinted else backoff
             if backoff is None or waited + wait > MAX_TOTAL_BACKOFF_SECONDS:
                 raise RateLimited(f"LaunchDarkly rate limited evaluate-instance after {attempt} attempts") from None
+            if deadline is not None:
+                deadline.allow_wait(wait)
             sleep(wait)
             waited += wait
 
 
-def evaluate(config, context, *, run=subprocess.run, ldcli="ldcli", sleep=time.sleep):
+def evaluate(config, context, *, run=subprocess.run, ldcli="ldcli", sleep=time.sleep, deadline=None):
     flag = config["flag"]
     doc = _evaluate_instance([ldcli, "contexts", "evaluate-instance", "--project", flag["project"],
                               "--environment", flag["environment"], "--data", json.dumps(context),
-                              "-o", "json"], run, sleep)
+                              "-o", "json"], run, sleep, deadline)
     item = next((i for i in doc.get("items", []) if i.get("key") == flag["key"]), None)
     if item is None:
         raise rm_common.UsageError(f"flag {flag['key']!r} missing from evaluate-instance results")
@@ -161,11 +203,17 @@ def _reaches_moving_part(served, moving_part):
     return served["reason_kind"] == "RULE_MATCH" and served["rule_id"] == moving_part["rule_id"]
 
 
-def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms, sleep=time.sleep):
+def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms, sleep=time.sleep,
+         clock=time.monotonic):
     parser = argparse.ArgumentParser(description="Check served values against the plan.")
     parser.add_argument("--config", required=True)
     parser.add_argument("--sample", type=int)
+    parser.add_argument("--max-seconds", type=float, default=DEFAULT_MAX_RUN_SECONDS)
     args = parser.parse_args(argv)
+    if args.max_seconds <= 0:
+        print("--max-seconds must be above 0", file=sys.stderr)
+        return 64
+    deadline = Deadline(args.max_seconds, clock)
     try:
         config = rm_common.load_doc(args.config, "config")
         flag_cfg = config["flag"]
@@ -181,9 +229,11 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms, sle
         def paced_evaluate(entry):
             nonlocal calls
             if calls and interval:
+                deadline.allow_wait(interval)
                 sleep(interval)
             calls += 1
-            return evaluate(config, build_context(entry, config, needed), run=run, ldcli=ldcli, sleep=sleep)
+            return evaluate(config, build_context(entry, config, needed), run=run, ldcli=ldcli, sleep=sleep,
+                            deadline=deadline)
 
         internal, excluded, sampled = [], [], []
         incomplete = None
@@ -199,7 +249,7 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms, sle
             for entry in sample_entries(config, run=run, which=which, now_ms=now(), size=args.sample,
                                          required=required_attributes(config, needed)):
                 sampled.append({"key": entry["key"], **paced_evaluate(entry)})
-        except RateLimited as error:
+        except Incomplete as error:
             incomplete = str(error)
     except rm_common.CliError as error:
         print(f"CLI failed: {error}", file=sys.stderr)

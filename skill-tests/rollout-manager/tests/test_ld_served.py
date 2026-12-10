@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import pathlib
+import subprocess
 import tempfile
 import unittest
 
@@ -111,15 +112,16 @@ class EvaluateTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
-    def run_main(self, cfg, ld, nr=None, extra=(), sleeps=None):
+    def run_main(self, cfg, ld, nr=None, extra=(), sleeps=None, run=None):
         sleeps = [] if sleeps is None else sleeps
         with tempfile.TemporaryDirectory() as tmp:
             path = pathlib.Path(tmp) / "config.json"
             path.write_text(json.dumps(cfg), encoding="utf-8")
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-                code = ld_served.main(["--config", str(path), *extra], run=fakes.routed(ld=ld, nr=nr),
-                                      which=lambda n: n, now=lambda: T, sleep=sleeps.append)
+                code = ld_served.main(["--config", str(path), *extra], run=run or fakes.routed(ld=ld, nr=nr),
+                                      which=lambda n: n, now=lambda: T, sleep=sleeps.append,
+                                      clock=lambda: sum(sleeps))
         return code, json.loads(out.getvalue()) if out.getvalue() else None
 
     def config(self, n=200):
@@ -271,6 +273,50 @@ class MainTests(unittest.TestCase):
         self.assertFalse(out["ok"])
         self.assertIsNone(out["sample"]["ok"])
         self.assertLessEqual(sum(sleeps), ld_served.MAX_TOTAL_BACKOFF_SECONDS)
+
+    def test_run_stops_at_its_time_limit_and_prints_partial_result(self):
+        sleeps = []
+        code, out = self.run_main(self.config(20), fakes.FakeLd(self.flag(), evaluator=evaluator(0)),
+                                  extra=("--max-seconds", "5"), sleeps=sleeps)
+        self.assertEqual(code, 66)
+        self.assertFalse(out["complete"])
+        self.assertIn("time limit", out["incomplete_reason"])
+        self.assertEqual(len(out["internal"]), 1)
+        self.assertEqual(len(out["excluded"]), 1)
+        self.assertLess(out["sample"]["n"], 20)
+        self.assertLessEqual(sum(sleeps), 5)
+
+    def test_backoff_that_would_pass_the_time_limit_stops_instead(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+        ld.rate_limited_evaluations = {1, 2}
+        cfg = self.config(2)
+        cfg["contexts"]["min_call_interval_seconds"] = 0
+        sleeps = []
+        code, out = self.run_main(cfg, ld, extra=("--max-seconds", "3"), sleeps=sleeps)
+        self.assertEqual(code, 66)
+        self.assertIn("time limit", out["incomplete_reason"])
+        self.assertEqual(sleeps, [2])
+
+    def test_a_call_cannot_run_past_the_time_limit(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+        timeouts = []
+        routed = fakes.routed(ld=ld)
+
+        def run(argv, **kwargs):
+            if argv[1:3] == ["contexts", "evaluate-instance"]:
+                timeouts.append(kwargs["timeout"])
+                if len(timeouts) == 3:
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return routed(argv, **kwargs)
+
+        cfg = self.config(5)
+        cfg["contexts"]["min_call_interval_seconds"] = 10
+        code, out = self.run_main(cfg, ld, extra=("--max-seconds", "50"), run=run)
+        self.assertEqual(timeouts, [50, 40, 30])
+        self.assertEqual(code, 66)
+        self.assertFalse(out["complete"])
+        self.assertIn("time limit", out["incomplete_reason"])
+        self.assertEqual(out["sample"]["n"], 0)
 
     def test_internal_and_excluded_are_evaluated_before_the_sample(self):
         ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))

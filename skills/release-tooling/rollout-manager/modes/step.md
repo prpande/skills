@@ -49,7 +49,8 @@ it exits 1.
      and open a trip with `--kind assert-failed`. Make no further change
      until the user decides. The snapshot in `ld-snapshots/` shows the flag
      as it was before.
-4. Run `ld_served.py --config <f>/config.json`.
+4. Run `ld_served.py --config <f>/config.json` with a 10-minute tool
+   timeout (600000 ms): it paces its calls and stops itself at 9 minutes.
    - **0:** served values are as expected. If the sample saw zero hits,
      `sample.detects_zero` is false and the step is above 0%, the sample
      was too small to tell a step that serves nobody from a correct one:
@@ -61,8 +62,9 @@ it exits 1.
      `--kind served-mismatch` and push a notification.
    - **64 or 66:** the served check did not finish: bad usage, `ldcli` or
      the evaluate call failed, an evaluation returned an error or a
-     non-Boolean value, or LaunchDarkly kept rate limiting it. After rate
-     limiting the JSON still lists what was evaluated, with
+     non-Boolean value, LaunchDarkly kept rate limiting it, or it reached
+     its time limit. After rate limiting or the time limit the JSON still
+     lists what was evaluated, with
      `"complete": false` and `incomplete_reason`; a partial result is
      never a pass. Report that the served values are unchecked, push a
      notification and open a trip with `--kind served-mismatch`.
