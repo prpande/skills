@@ -63,7 +63,7 @@
       "account": "main",
       "source": {
         "kind": "facet",
-        "query": "SELECT filter(count(*), WHERE http.statusCode >= 500 OR http.statusCode IS NULL) AS value, count(*) AS n FROM Span WHERE appName = '<app-name>' AND category = 'http' AND server.address IN ('<host-a>', '<host-b>') FACET server.address LIMIT 50 SINCE {since} UNTIL {until}"
+        "query": "SELECT filter(count(*), WHERE http.statusCode >= 500 OR http.statusCode IS NULL) AS value, count(*) AS n FROM Span WHERE appName = '<app-name>' AND category = 'http' AND server.address IN ('<new-path-host-a>', '<new-path-host-b>') FACET server.address LIMIT 50 SINCE {since} UNTIL {until}"
       }
     },
     {

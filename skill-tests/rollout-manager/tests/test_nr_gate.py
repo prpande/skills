@@ -173,6 +173,28 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(evaluate(gate, self.agg(150, 1000), step=25, cfg=cfg)[0]["result"], "fail")
         self.assertEqual(evaluate(gate, self.agg(170, 1000), step=25, cfg=cfg)[0]["result"], "pass")
 
+    def test_derived_max_share_allows_for_chance_and_at_least_one_bucket(self):
+        gate = {"name": "sites", "role": "cohort", "rule": "max_share", "threshold_factor": 1.5, "min_n": 20,
+                "account": "main", "source": {"kind": "aggregate", "query": AGG}}
+        for value, n, step, outcome in ((1, 40, 1, "pass"), (2, 40, 1, "pass"), (3, 40, 1, "fail"),
+                                        (30, 100, 1, "fail"), (1, 20, 0.1, "pass"), (140, 1000, 10, "pass"),
+                                        (200, 1000, 10, "fail")):
+            with self.subTest(value=value, n=n, step=step):
+                self.assertEqual(evaluate(gate, self.agg(value, n), step=step)[0]["result"], outcome)
+
+    def test_derived_min_share_allows_for_chance(self):
+        gate = {"name": "vol", "role": "volume", "rule": "min_share", "threshold_factor": 0.7, "min_n": 200,
+                "account": "main", "source": {"kind": "aggregate", "query": AGG}}
+        for value, n, step, outcome in ((0, 200, 1, "pass"), (3000, 10000, 50, "fail"),
+                                        (4900, 10000, 50, "pass")):
+            with self.subTest(value=value, n=n, step=step):
+                self.assertEqual(evaluate(gate, self.agg(value, n), step=step)[0]["result"], outcome)
+
+    def test_absolute_share_threshold_has_no_chance_margin(self):
+        gate = {"name": "leak", "role": "cohort", "rule": "max_share", "threshold": 0.03, "min_n": 20,
+                "account": "main", "source": {"kind": "aggregate", "query": AGG}}
+        self.assertEqual(evaluate(gate, self.agg(2, 40), step=1)[0]["result"], "fail")
+
     def test_baseline_offset_and_site_chunks(self):
         sites = [str(i) for i in range(600)]
 

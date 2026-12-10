@@ -71,7 +71,9 @@ From the volume, write down in the plan:
 
 - **Gates:** the core gate from `references/gates.md`, on the endpoints the
   change touches, plus an extra for each thing the change can break without
-  a 500. Say why each extra exists.
+  a 500. Say why each extra exists. The wrong-host gate lists only hosts
+  the new path calls and the old path does not; name them and how you
+  know, or leave the gate out when there are none.
 - **Contexts:** the internal and excluded contexts, plus a sample source
   that yields real bucket keys and the attributes the flag's rules test.
 - **Test environment:** ask which environment step 0 is rehearsed on, and

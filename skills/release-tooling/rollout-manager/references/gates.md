@@ -38,14 +38,22 @@ parts and writes what it decided into the check report.
      unavailable or rejected does not undo it; that exclusion is listed with
      a null count and its own error.
 2. **Wrong-host backstop** (`role: wrong_host`). A host whose 503s or
-   network errors are above half its flag-path calls, with n ≥ `min_n`,
-   gives `hard`. A wrong host fails everything. With no failing host in
-   view, an empty result or a facet at its `LIMIT` is `thin`, because a bad
-   host may sit past the limit. Rows without `value` and `n` exit 64.
-   - **Query all of the service's traffic to the host, not flag-path spans.**
-     Custom transaction attributes such as the flag-path marker are not on
-     Span events, and spans are sampled, so a Span query filtered to the
-     flag path is always empty and the gate stays `thin`.
+   network errors are above half its calls, with n ≥ `min_n`, gives
+   `hard`. A wrong host fails everything. With no failing host in view, an
+   empty result or a facet at its `LIMIT` is `thin`, because a bad host
+   may sit past the limit. Rows without `value` and `n` exit 64.
+   - **List only hosts the new path calls and the old path does not.** The
+     query counts the service's Span traffic to those hosts: custom
+     transaction attributes such as the flag-path marker are not on Span
+     events, so a Span query filtered to the flag path is always empty.
+     Because only the new path calls a listed host, every call counted is
+     the new path's, and a failing listed host is the new path's failure.
+   - **Never list a host both paths call.** An outage there that only the
+     old path meets would read as `hard` and turn the flag off, and a new
+     path failing against it stays under half of the host's calls at every
+     automatic step. The error and latency gates judge shared hosts. When
+     the new path calls no host of its own, leave the gate out and say so
+     in the plan.
 3. **Latency against a like-for-like baseline** (`role: latency`,
    `max_ratio_vs_baseline`).
    - **What is compared:** flag-path p95 in the window against the same
@@ -80,9 +88,12 @@ little leakage.
 
 `references/config.example.json` ships `new-path-site-share`: distinct
 sites on the new path over all distinct sites, scored by `max_share` with
-`threshold_factor` 1.5, so the share may not exceed 1.5 times the step. At
-high steps that cap passes everything; the leak check above needs an
-absolute `threshold` and a source that counts the leaking sites.
+`threshold_factor` 1.5, so the share may not exceed 1.5 times the step,
+widened for sampling noise and never below one site (see Rule results). At
+40 sites and a 1% step it passes up to 2 sites and fails at 3, which
+chance gives well under 1% of windows, while a real leak of many sites
+still fails. At high steps the cap passes everything; the leak check above
+needs an absolute `threshold` and a source that counts the leaking sites.
 
 ## Extras (per change, written at plan time)
 
@@ -137,7 +148,13 @@ approves. Record every created id, then read each one back.
   query is capped.
 - `max_rate` is `value / n × per`; `per` defaults to 1000.
 - `min_share` and `max_share` compare `value / n` with `threshold`, or with
-  `threshold_factor × step/100 × version_ceiling`.
+  a limit derived from the expected share `p = step/100 × version_ceiling`.
+  A derived limit allows for sampling noise of 3 standard deviations,
+  `3 × sqrt(p(1-p)/n)`: `min_share` passes at or above the lower of
+  `threshold_factor × p` and `p` minus that margin (never below 0);
+  `max_share` passes at or below the highest of `threshold_factor × p`,
+  `p` plus that margin, and one bucket (`1/n`). An absolute `threshold`
+  has no margin.
 
 ## Verdicts
 

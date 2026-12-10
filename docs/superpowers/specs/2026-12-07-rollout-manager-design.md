@@ -356,9 +356,11 @@ it decided in the check report.
    error matches a downstream exclusion in the config. An exclusion is
    added only after showing the same error on routes that never read the
    flag in the same hours; every excluded 500 is listed with its reason.
-   Wrong-host backstop: 503s or network errors above half of the flag
-   path's calls to one host in an interval give a `hard` verdict (a wrong
-   host fails everything).
+   Wrong-host backstop: 503s or network errors above half of the calls to
+   one host in an interval give a `hard` verdict (a wrong host fails
+   everything). The gate lists only hosts that the new path calls and the
+   old path does not, so every call it counts is the new path's; a host
+   both paths call is judged by the error and latency gates instead.
 2. **Latency against a like-for-like baseline.** Flag-path p95 in the
    window against the same sites' control-path p95 at the same weekday and
    hour a week earlier, n ≥ 50 each side (thresholds from the plan;
@@ -388,7 +390,11 @@ exists.
 `min_share` / `max_share`. Each takes `min_n`. Below `min_n`, or with no
 rows, the rule is `short`: too few rows to judge the window, and nothing
 failed in it. A `max_count` value above its threshold fails at any n, and
-so does an error count above the core gate's threshold.
+so does an error count above the core gate's threshold. A share limit
+derived from the step (`threshold_factor`) widens by 3 standard deviations
+of sampling noise, and a `max_share` limit is never below one bucket, so a
+small population at a low step does not fail on chance alone; an absolute
+`threshold` is used as written.
 
 ### 6.4 Cohort and leak check
 

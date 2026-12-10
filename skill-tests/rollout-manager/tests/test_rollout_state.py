@@ -571,7 +571,7 @@ class ValidateConfigTests(Base):
         self.assertEqual(code, 0 if not problems else 64, problems)
         return [p["path"] for p in problems]
 
-    FILLS = {"<app-name>": "orders-api", "<host-a>": "host-a.internal", "<host-b>": "host-b.internal",
+    FILLS = {"<app-name>": "orders-api", "<new-path-host-a>": "host-a.internal", "<new-path-host-b>": "host-b.internal",
              "<internal-site-key>": "site-1", "<excluded-site-key>": "site-2", "<flag-key>": "orders-flag"}
 
     def fill_placeholders(self, config):
@@ -838,7 +838,7 @@ class ValidateConfigTests(Base):
     def test_example_cohort_gate_runs_through_nr_gate(self):
         gate = next(g for g in self.config["gates"] if g["role"] == "cohort")
         outcomes = {}
-        for label, value in (("under", 1), ("over", 5)):
+        for label, value in (("under", 1), ("over", 8)):
             result = nr_gate.evaluate(gate, T, T + H, step_pct=10, config=self.config,
                                       query_fn=lambda query, value=value: [{"value": value, "n": 20}])
             outcomes[label] = result["result"]

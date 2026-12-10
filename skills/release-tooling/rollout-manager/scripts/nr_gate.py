@@ -21,6 +21,7 @@ EXIT = {"clean": 0, "trip": 1, "hard": 2, "thin": 3, "short": 4}
 DEFAULT_MIN_ROWS_FOR_RATE = 1000
 RULES = ("max_count", "max_rate", "max_ratio_vs_baseline", "max_ratio_vs_control", "min_share", "max_share")
 SHARE_RULES = ("min_share", "max_share")
+SHARE_MARGIN_SIGMAS = 3
 SOURCE_KEYS = ("source", "baseline", "control", "n_source")
 QUERY_REJECTED = re.compile(r"syntax error|nrql[_ ]syntax|parse error|failed to parse|invalid nrql|"
                             r"mismatched input|extraneous input|no viable alternative", re.I)
@@ -259,6 +260,14 @@ def wrong_host_check(gate, since, until, *, config, query_fn):
     return _result(gate, "pass", **report, detail=summary)
 
 
+def _share_threshold(rule, factor, expected, n):
+    """The step-derived share limit, with room for sampling noise at small n."""
+    margin = SHARE_MARGIN_SIGMAS * math.sqrt(expected * (1 - expected) / n)
+    if rule == "min_share":
+        return max(0.0, min(factor * expected, expected - margin))
+    return max(factor * expected, expected + margin, 1 / n)
+
+
 def evaluate(gate, since, until, *, step_pct, config, query_fn, pooled=False, now_ms=None):
     role = gate.get("role")
     if role == "errors":
@@ -300,7 +309,7 @@ def evaluate(gate, since, until, *, step_pct, config, query_fn, pooled=False, no
         value = flag["value"] / flag["n"]
         if threshold is None:
             expected = step_pct / 100 * config["flag"].get("version_ceiling", 1.0)
-            threshold = gate["threshold_factor"] * expected
+            threshold = _share_threshold(rule, gate["threshold_factor"], expected, flag["n"])
         ok = value >= threshold if rule == "min_share" else value <= threshold
     else:
         other = _other_side(gate, flag, since, until, query_fn)
