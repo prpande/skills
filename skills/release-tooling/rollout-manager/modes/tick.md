@@ -45,25 +45,32 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
       before any query, report or record, whatever your own verdict. Then
       carry on with the steps below to record the check and report, and stop
       this rollout's tick after them.
-   5. Judge what the script cannot:
+   5. Exit 5 (`empty`): no flag-path rows in the window. Tell which kind
+      with one count of all the service's transactions over the same window,
+      from the account the errors gate reads: about zero is `ingest` (New
+      Relic received nothing, or the service was down); normal volume is
+      `dark` (the new path got no traffic: targeting, routing or another
+      flag upstream). Put the kind in the report and the tick line, and push
+      a notification for the first `empty` window in a run of them.
+   6. Judge what the script cannot:
       - Is a 500 from a downstream failure? Prove it on routes that never
         read the flag before treating it as excluded, and treat it so only
         through a config change.
       - Is a latency trip driven by one or two sites? Compare each with its
         own four-week history.
       - If your verdict differs from the script's, it needs a written reason.
-   6. Write `checks/<window-end epoch ms>.md` per `references/reporting.md`.
-   7. Run `rollout_state.py record-check --start <s> --end <e> --verdict <script verdict> --report <path>`
+   7. Write `checks/<window-end epoch ms>.md` per `references/reporting.md`.
+   8. Run `rollout_state.py record-check --start <s> --end <e> --verdict <script verdict> --report <path>`
       with the window's own `start` and `end`; a span longer than one cadence
       window or across a flip is refused.
       Add `--session-verdict <v> --reason "<why>"` only when your verdict
       differs. A script `trip` or `hard` opens a trip either way, so the
       next step waits for the user's go.
-   8. Script `trip`: push a notification and report "RULE TRIPPED".
-   9. Script `hard`: push a notification and report. If `off` ran under the
+   9. Script `trip`: push a notification and report "RULE TRIPPED".
+   10. Script `hard`: push a notification and report. If `off` ran under the
       grant, stop this rollout's tick.
 3. Once a step has had at least one full window:
-   - **Any check since the flip is `short`:** run the pooled check only when
+   - **Any check since the flip is `short` or `empty`:** run the pooled check only when
      a window has ended since the newest pooled check for this step. Run
      `nr_gate.py --config <f>/config.json --pooled --since <flip, or approval for an adopted step> --until <last window end> --step <current step>`.
      Write `checks/pooled-<end epoch ms>.md`, then run
@@ -74,6 +81,7 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
      - Exit 1 or 2 opens a trip, unless a pooled check already opened one as bad or worse for this step, so
        push a notification and report "RULE TRIPPED" (exit 1) or "HARD
        FAILURE" (exit 2). Exit 2 here never runs `off.md`.
+     - Exit 4 or 5 records as it is; neither is evidence for a step.
    - **Otherwise:** run `nr_gate.py --pooled` over the same span and report
      the latency gates' values from it beside the per-interval values. This
      run is not recorded.
@@ -95,6 +103,10 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
      says it is, run
      `rollout_state.py resolve-trip --folder <f> --id <trip id> --resolution "<the user's words>"`
      before the step, which then runs with `how go`.
+   - **`last_check_clean` fails because the newest full check is `empty`:**
+     report "no flag-path traffic since <end of the last window with
+     flag-path rows>", with the kind (`ingest` or `dark`), and ask the user
+     for the go once, as above. Never step on it alone.
    - **Calibration is the gap:** if `calibrated` fails and a full check
      after approval exists, ask the user to accept calibration once. Show
      the numbers, and any threshold you propose to change. Changes go into

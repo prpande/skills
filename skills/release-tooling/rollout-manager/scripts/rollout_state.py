@@ -22,7 +22,7 @@ import sys
 import nr_gate
 import rm_common
 
-VERDICTS = ("clean", "trip", "hard", "thin", "short")
+VERDICTS = ("clean", "trip", "hard", "thin", "short", "empty")
 SETTLE_MS = 5 * 60_000
 LATE_FIRE_MS = 30 * 60_000
 
@@ -241,10 +241,10 @@ def cmd_record_check(paths, state, args, now, env):
         _need_verdict(verdict)
     if args.session_verdict and not (args.reason or "").strip():
         raise Refused("a session verdict needs --reason")
-    if args.verdict in ("thin", "short") and args.session_verdict == "clean":
+    if args.verdict in ("thin", "short", "empty") and args.session_verdict == "clean":
         raise Refused(f"a {args.verdict} result is never clean")
-    if args.verdict == "thin" and args.session_verdict == "short":
-        raise Refused("a thin result is never short")
+    if args.verdict in ("thin", "empty") and args.session_verdict == "short":
+        raise Refused(f"a {args.verdict} result is never short")
     check = {"start": args.start, "end": args.end, "verdict": args.verdict,
              "session_verdict": args.session_verdict, "reason": args.reason, "report": args.report}
     state["checks"].append(check)

@@ -8,6 +8,7 @@ colons, which Windows filenames refuse.
 The first line is exactly one of:
 - `clean`
 - `short`
+- `EMPTY: no flag-path traffic` (then `ingest` or `dark`, see `modes/tick.md`)
 - `thin`
 - `RULE TRIPPED`
 - `HARD FAILURE`
@@ -38,6 +39,8 @@ shape over the span from the flip.
 
 Send one, under 200 characters and naming the flag, for:
 - a `trip` or `hard` verdict;
+- the first `empty` window since the step's flip, or since the last window
+  with flag-path rows;
 - any flag-off;
 - any step;
 - an outside change to the flag;

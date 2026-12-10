@@ -167,6 +167,21 @@ class PolicyTests(unittest.TestCase):
         detail = {c["name"]: c["detail"] for c in decision["conditions"]}["pooled_evidence"]
         self.assertIn("no pooled check", detail)
 
+    def test_newest_window_without_flag_path_traffic_blocks_despite_a_clean_pooled_check(self):
+        def change(state):
+            self.all_short(self.pooled_record())(state)
+            max(state["checks"], key=lambda c: c["end"])["verdict"] = "empty"
+        decision = policy.decide(self.make(state_change=change), now_ms=NOW, live_version=7)
+        self.assertEqual(self.failing(decision), ["last_check_clean"])
+        detail = {c["name"]: c["detail"] for c in decision["conditions"]}["last_check_clean"]
+        self.assertIn("empty", detail)
+
+    def test_an_earlier_empty_window_needs_pooled_evidence_like_a_short_one(self):
+        def change(state):
+            min(state["checks"], key=lambda c: c["end"])["verdict"] = "empty"
+        decision = policy.decide(self.make(state_change=change), now_ms=NOW, live_version=7)
+        self.assertEqual(self.failing(decision), ["pooled_evidence"])
+
     def test_clean_pooled_check_over_the_step_allows(self):
         decision = policy.decide(self.make(state_change=self.all_short(self.pooled_record())),
                                  now_ms=NOW, live_version=7)

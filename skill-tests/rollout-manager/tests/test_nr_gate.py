@@ -571,6 +571,25 @@ class VerdictAndMainTests(unittest.TestCase):
         self.assertEqual(nr_gate.verdict([{"result": "short"}, {"result": "thin"}]), "thin")
         self.assertEqual(nr_gate.verdict([{"result": "short"}, {"result": "fail"}]), "trip")
 
+    def test_no_flag_path_rows_is_empty_not_short_or_clean(self):
+        no_rows = {"role": "errors", "result": "short", "n": 0}
+        self.assertEqual(nr_gate.verdict([no_rows, {"result": "pass"}]), "empty")
+        self.assertEqual(nr_gate.verdict([no_rows, {"result": "short", "n": 0}]), "empty")
+        self.assertEqual(nr_gate.verdict([no_rows, {"result": "fail"}]), "trip")
+        self.assertEqual(nr_gate.verdict([no_rows, {"result": "thin"}]), "thin")
+        self.assertEqual(nr_gate.verdict([dict(no_rows, n=3), {"result": "pass"}]), "short")
+        self.assertEqual(nr_gate.verdict([no_rows, dict(no_rows, n=None, result="thin")]), "thin")
+        self.assertEqual(nr_gate.verdict([{"role": "extra", "result": "short", "n": 0}]), "short")
+
+    def test_window_with_no_flag_path_rows_exits_5(self):
+        errors = HardTests().gate()
+        extra = {"name": "a", "role": "extra", "rule": "max_count", "threshold": 5, "account": "main",
+                 "source": {"kind": "aggregate", "query": AGG}}
+        nr = fakes.FakeNr(HardTests().rows({}, total=0))
+        code, out = self.run_main(config(gates=[errors, extra]), nr)
+        self.assertEqual(code, 5)
+        self.assertEqual(json.loads(out)["verdict"], "empty")
+
     def test_short_window_exits_4(self):
         nr = fakes.FakeNr(lambda q, s, u: [{"value": 1, "n": 3}])
         cfg = self.two_gates()

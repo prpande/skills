@@ -2,7 +2,8 @@
 
 Usage: nr_gate.py --config <config.json> --since <ms> --until <ms> --step <pct> [--pooled]
 --pooled judges a whole step: errors gates use only the rate prong, max_count gates pass (judged per window).
-Exit 0 clean, 1 trip, 2 hard, 3 thin, 4 short, 64 config or usage error, 66 newrelic unavailable.
+Exit 0 clean, 1 trip, 2 hard, 3 thin, 4 short, 5 empty (no flag-path rows), 64 config or usage error,
+66 newrelic unavailable.
 Never touches LaunchDarkly.
 """
 import argparse
@@ -17,7 +18,7 @@ import rm_common
 CAP = 5000
 SITE_CHUNK = 250
 DEFAULT_FACET_LIMIT = 10
-EXIT = {"clean": 0, "trip": 1, "hard": 2, "thin": 3, "short": 4}
+EXIT = {"clean": 0, "trip": 1, "hard": 2, "thin": 3, "short": 4, "empty": 5}
 DEFAULT_MIN_ROWS_FOR_RATE = 1000
 RULES = ("max_count", "max_rate", "max_ratio_vs_baseline", "max_ratio_vs_control", "min_share", "max_share")
 SHARE_RULES = ("min_share", "max_share")
@@ -335,6 +336,9 @@ def verdict(results):
         return "trip"
     if not results or any(r["result"] == "thin" for r in results):
         return "thin"
+    flag_rows = [r.get("n") for r in results if r.get("role") == "errors"]
+    if flag_rows and all(n == 0 for n in flag_rows):
+        return "empty"
     if any(r["result"] == "short" for r in results):
         return "short"
     return "clean"

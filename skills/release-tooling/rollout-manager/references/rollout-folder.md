@@ -70,7 +70,7 @@ traffic never sends.
 | `flag_version`, `flag_weights` | `ld_step.py`, `adopt-baseline` | the last version the skill wrote or verified, and its moving-part weights |
 | `steps[]` | same | `{from, to, version, at, how, quote}`; `how` is `init`, `auto`, `go`, `off` or `adopted` |
 | `checks[]` | `record-check` | `{start, end, verdict, session_verdict, reason, report}` |
-| `pooled[]` | `record-pooled` | `{start, end, verdict, report, recorded_at}`: checks over a whole step, needed after `short` windows; each starts between the flip and the point its evidence starts counting (the flip, or plan approval for an adopted step) and ends after the previous one |
+| `pooled[]` | `record-pooled` | `{start, end, verdict, report, recorded_at}`: checks over a whole step, needed after `short` or `empty` windows; each starts between the flip and the point its evidence starts counting (the flip, or plan approval for an adopted step) and ends after the previous one |
 | `uncovered[]` | `windows`, `record-uncovered` | `{start, end, why}` |
 | `last_end` | same | end of the last window checked or written off |
 | `trips[]` | `record-check`, `record-pooled`, `open-trip` | `{id, opened_at, kind, summary, resolved_at, resolution}`; a trip from a pooled check also carries `source: "pooled"` |

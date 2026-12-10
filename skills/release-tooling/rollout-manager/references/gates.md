@@ -28,7 +28,9 @@ parts and writes what it decided into the check report.
      the gate's `threshold` (0 by default) gives a trip, at any volume, even
      when the count query is capped. With
      no such count, fewer flag-path rows than `min_n`, or none at all
-     (`n_source` empty or 0), give `short`.
+     (`n_source` empty or 0), give `short`. When every errors gate counts 0
+     flag-path rows and nothing else failed or hit a cap, the window's
+     verdict is `empty`.
      Errors at 2+ sites give `hard` even when the `n_source` query is
      unavailable or rejected; the total and rate are then reported as unknown.
      A count above the threshold fails the gate in that case too, with the
@@ -165,6 +167,7 @@ approves. Record every created id, then read each one back.
 | `hard` | hard thresholds above; flag-off under the grant | 2 |
 | `thin` | a cap hit, New Relic unavailable, a wrong-host result it cannot judge, or no gates; not clean, not a trip | 3 |
 | `short` | nothing failed, and at least one gate had fewer rows than `min_n`; the window counts as checked, and the step needs a clean pooled check | 4 |
+| `empty` | nothing failed or hit a cap, and every errors gate's `n_source` counted 0 flag-path rows: the new path was dark or New Relic received nothing. The window counts as checked, never as clean or short, and no automatic step follows it | 5 |
 
 A gate whose query is rejected, or that lacks a required key such as `source`,
 exits 64 with no verdict, unless another gate already gave `hard`. Then the
@@ -175,12 +178,14 @@ The session can disagree with a script verdict only by recording a
 `--session-verdict` with a `--reason`. A script `trip` or `hard` opens a trip
 whatever the session verdict says, so the next step still needs the user's
 go. To stop a cause tripping again, add an exclusion to the config, which
-needs re-approval. The session never records `clean` over `thin` or
-`short`, nor `short` over `thin`, and `rollout_state.py` refuses both.
+needs re-approval. The session never records `clean` over `thin`, `short`
+or `empty`, nor `short` over `thin` or `empty`, and `rollout_state.py`
+refuses each.
 
 ## Pooled check
 
-A low-volume step has `short` windows. Before an automatic step after one,
+A low-volume step has `short` or `empty` windows. Before an automatic step
+after one,
 `policy.py` needs a clean pooled check: `nr_gate.py --pooled` over the whole
 step, from the flip (at or before plan approval, for an adopted step) to the
 last window's end, recorded with `rollout_state.py record-pooled`. The newest

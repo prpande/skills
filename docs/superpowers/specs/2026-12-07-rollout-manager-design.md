@@ -411,6 +411,7 @@ plan threshold (3% by default; cached flag values cause a little).
 | `hard` | countable 500s at 2+ sites, or above 0.1% of flag-path rows in an interval with at least `hard.min_rows_for_rate` (1,000) flag-path rows, or the wrong-host backstop | 2 |
 | `thin` | a query capped, New Relic unavailable, a wrong-host result it cannot judge, or no gates; not clean, not a trip | 3 |
 | `short` | nothing failed, and a rule had fewer rows than `min_n`; the window counts as checked, and the step needs a clean pooled check (section 7) | 4 |
+| `empty` | nothing failed or capped, and every errors gate counted 0 flag-path rows (new path dark, or no New Relic ingest); the window counts as checked, never as clean or short, and no automatic step follows it: the session tells ingest from dark with one service-wide count and asks the user | 5 |
 | — | config or usage error | 64 |
 | — | newrelic CLI or account unavailable | 66 |
 
@@ -421,7 +422,8 @@ re-approves. `rollout_state.py record-check` stores the script verdict
 and, when the session's differs, the session verdict with its reason,
 beside it and never in its place: a script `trip` or `hard` always opens
 a trip, and `off` under the grant acts on a script `hard` whatever the
-session says. The session never upgrades `thin` or `short` to `clean`.
+session says. The session never upgrades `thin`, `short` or `empty` to
+`clean`, nor `thin` or `empty` to `short`.
 
 ### 6.6 NRQL rules the scripts enforce
 
@@ -456,9 +458,10 @@ prints each condition and its value:
 7. Every window since the flip time is checked (no uncovered window);
    for an adopted rung, since plan approval, as nothing watched it before,
    the last check covering at least one full cadence interval is `clean`
-   or `short`, and that check ended within the last two cadence intervals.
+   or `short` (an `empty` one blocks), and that check ended within the last
+   two cadence intervals.
 8. Now is inside `step_window_utc` on a `step_days` day.
-9. When any check since the flip is `short`, a pooled check (`nr_gate.py
+9. When any check since the flip is `short` or `empty`, a pooled check (`nr_gate.py
    --pooled` over the whole step, recorded with `rollout_state.py
    record-pooled`) that starts at the flip (or at or before plan approval,
    for an adopted rung) and ends at or after the last full check is

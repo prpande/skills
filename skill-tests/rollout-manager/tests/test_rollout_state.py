@@ -305,6 +305,15 @@ class RecordCheckTests(Base):
                                       "--reason", "saw errors", now=T + H)[0], 0)
         self.assertEqual([t["kind"] for t in rollout_state.open_trips(self.state())], ["trip"])
 
+    def test_empty_window_is_recorded_and_never_clean_or_short(self):
+        args = ["--start", str(T), "--end", str(T + H), "--report", "r.md", "--verdict", "empty"]
+        for session in ("clean", "short"):
+            self.assertEqual(self.run_cmd("record-check", *args, "--session-verdict", session,
+                                          "--reason", "quiet hour", now=T + H)[0], 1)
+        self.assertEqual(self.state()["checks"], [])
+        self.assertEqual(self.run_cmd("record-check", *args, now=T + H)[0], 0)
+        self.assertEqual(self.state()["checks"][0]["verdict"], "empty")
+
     def pooled(self, start, end, verdict="clean", now=None):
         return self.run_cmd("record-pooled", "--start", str(start), "--end", str(end), "--verdict", verdict,
                             "--report", "pooled.md", now=now or end)
