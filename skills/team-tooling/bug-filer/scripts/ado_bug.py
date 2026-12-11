@@ -30,7 +30,10 @@ CREDENTIAL_VALUE = re.compile(r"^[A-Za-z0-9+/_=-]{40,}$")
 GUID = re.compile(r"\b[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\b")
 LONG_TOKEN = re.compile(r"\b(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{32,}\b")
 SECRET_ASSIGNMENT = re.compile(r"(?i)\b(password|passwd|pwd|secret|authorization|bearer)\s*[:=]\s*\S+")
-TEXT_URL = re.compile(r"https?://[^\s\"'<>]+")
+TEXT_URL = re.compile(r"(?i)https?://[^\s\"'<>]+")
+URL_USERINFO = re.compile(r"(?i)^([a-z][a-z0-9+.-]*://)[^/?#@]*@")
+URL_PARAM_VALUE = re.compile(r"([?#&;][^=&;#?]*=)[^&;#]*")
+MASK = "***"
 URL_TRAILING = ".,;)]!?\"'"
 URL_ATTRIBUTES = ("href", "src", "srcset", "action", "data", "poster")
 AZURE_REPOS_COMMIT = re.compile(r"^GC[0-9a-f]{40}$")
@@ -61,9 +64,10 @@ class _Collector(HTMLParser):
         self._section_body: list[str] | None = None
 
     def handle_starttag(self, tag, attrs):
-        values = dict(attrs)
-        for attribute in URL_ATTRIBUTES:
-            value = (values.get(attribute) or "").strip()
+        for attribute, value in attrs:
+            if attribute not in URL_ATTRIBUTES:
+                continue
+            value = (value or "").strip()
             if attribute == "srcset":
                 candidates = [c.split()[0] for c in value.split(",") if c.strip()]
             else:
@@ -167,36 +171,52 @@ def _snippet(text: str, start: int, end: int) -> str:
     return text[max(0, start - 20):end + 20]
 
 
+def _masked_url(url: str) -> str:
+    return URL_PARAM_VALUE.sub(rf"\g<1>{MASK}", URL_USERINFO.sub(rf"\g<1>{MASK}@", url))
+
+
+def _masked_token(value: str) -> str:
+    return value if SHA40.match(value) else f"{value[:4]}{MASK}"
+
+
+def _masked_text(text: str) -> str:
+    text = TEXT_URL.sub(lambda m: _masked_url(m.group(0)), text)
+    text = SECRET_ASSIGNMENT.sub(lambda m: f"{m.group(1)}={MASK}", text)
+    return LONG_TOKEN.sub(lambda m: _masked_token(m.group(0)), text)
+
+
 def lint(html: str, *, sections: bool = True) -> LintResult:
     parsed = parse_html(html)
     result = LintResult()
 
-    source = parsed.text if DASH.search(parsed.text) else html
+    source = _masked_text(parsed.text if DASH.search(parsed.text) else html)
     dash = DASH.search(source)
     if dash:
         result.errors.append(f'em or en dash: "{_snippet(source, dash.start(), dash.end())}"')
+    elif DASH.search(parsed.text) or DASH.search(html):
+        result.errors.append("em or en dash inside a masked value")
 
     for url in _urls(parsed):
         ref = GITHUB_REF.match(url)
         permalink = bool(ref and SHA40.match(ref.group(1)))
         if ref and not permalink:
-            result.errors.append(f"github link not at a 40-character SHA: {url}")
+            result.errors.append(f"github link not at a 40-character SHA: {_masked_url(url)}")
         problem = _credential_problem(url)
         if problem:
-            result.errors.append(f"{problem}: {url}")
+            result.errors.append(f"{problem}: {_masked_url(url)}")
 
     if sections:
         result.errors.extend(_section_errors(parsed.sections))
 
     for match in GUID.finditer(parsed.text):
-        result.flags.append(f"GUID-shaped string: {match.group(0)}")
+        result.flags.append(f"GUID-shaped string: {match.group(0)[:8]}{MASK}")
     for match in LONG_TOKEN.finditer(parsed.text):
         value = match.group(0)
         if SHA40.match(value) or GUID.fullmatch(value):
             continue
-        result.flags.append(f"token-shaped string: {value}")
+        result.flags.append(f"token-shaped string: {_masked_token(value)} ({len(value)} characters)")
     for match in SECRET_ASSIGNMENT.finditer(parsed.text):
-        result.flags.append(f"secret-shaped assignment: {match.group(0)}")
+        result.flags.append(f"secret-shaped assignment: {match.group(1)}={MASK}")
     return result
 
 

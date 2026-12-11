@@ -115,7 +115,8 @@ class LintTests(unittest.TestCase):
         leaky = 'see <img srcset="https://x.example/a 1x, https://x.example/b?sig=secret 2x"> this'
         errors = ado_bug.lint(prose(leaky)).errors
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn("https://x.example/b?sig=secret", errors[0])
+        self.assertIn("https://x.example/b?sig=", errors[0])
+        self.assertNotIn("secret", errors[0])
 
         clean = 'see <img srcset="https://x.example/a 1x, https://x.example/b 2x"> this'
         self.assertEqual(ado_bug.lint(prose(clean)).errors, [])
@@ -201,6 +202,43 @@ class LintHardeningTests(unittest.TestCase):
                        f'<img srcset="{url} 2x, https://x.example/b 1x">'):
             with self.subTest(markup=markup):
                 self.assertEqual(len(self.credential_errors(markup)), 1)
+
+    def test_every_duplicate_url_attribute_is_checked(self):
+        for markup in ('<a href="https://x.example/?token=abc" href="https://x.example/">x</a>',
+                       '<a href="https://x.example/" href="https://x.example/?token=abc">x</a>'):
+            with self.subTest(markup=markup):
+                self.assertEqual(len(self.credential_errors(markup)), 1)
+
+    def test_text_url_scheme_is_case_insensitive(self):
+        for scheme in ("HTTPS", "Https", "HTTP"):
+            with self.subTest(scheme=scheme):
+                self.assertEqual(len(self.credential_errors(f"see {scheme}://x.example/?token=abc")), 1)
+
+    def test_lint_output_masks_secret_values(self):
+        cases = (
+            ('<a href="https://x.example/f?sig=Zq7SecretValue">x</a>', "Zq7SecretValue", "x.example/f?sig="),
+            ('<a href="https://bob:Zq7SecretValue@x.example/">x</a>', "Zq7SecretValue", "x.example"),
+            (f'<a href="https://github.com/acme/ledger/blob/main/a.cs?token=Zq7SecretValue">x</a>',
+             "Zq7SecretValue", "github.com/acme/ledger"),
+            ("see https://x.example/f#access_token=Zq7SecretValue now", "Zq7SecretValue", "access_token="),
+            ("sent password=Zq7SecretValue — then it failed", "Zq7SecretValue", "em or en dash"),
+            ("value aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE", "aB3d"),
+            ("trace 3f2a1b4c-0d9e-4f6a-8b7c-1d2e3f4a5b6c", "3f2a1b4c-0d9e-4f6a-8b7c-1d2e3f4a5b6c", "3f2a1b4c"),
+            ("sent password=Zq7SecretValue in the body", "Zq7SecretValue", "password"),
+        )
+        for markup, secret, location in cases:
+            with self.subTest(markup=markup):
+                result = ado_bug.lint(prose(markup))
+                output = "\n".join(result.errors + result.flags)
+                self.assertTrue(output, "nothing was reported")
+                self.assertNotIn(secret, output)
+                self.assertIn(location, output)
+
+    def test_dash_inside_masked_value_is_still_an_error(self):
+        for markup in ("see https://x.example/?q=a&mdash;b now", "see https://x.example/?q=a—b now"):
+            with self.subTest(markup=markup):
+                errors = ado_bug.lint(prose(markup)).errors
+                self.assertTrue(any("dash" in e for e in errors), errors)
 
     def test_credential_in_text_url_with_trailing_punctuation(self):
         for tail in (".", ",", ";", ")", "]", "!", "?", '"', "'"):
@@ -989,12 +1027,14 @@ class WriteCommandTests(AdoTestCase):
 
     def test_comment_with_credential_url_is_refused(self):
         html_file = self.home / "comment.html"
-        html_file.write_text('<p>See <a href="https://fn.example/api/x?code=abc">this</a></p>', encoding="utf-8")
+        html_file.write_text('<p>See <a href="https://fn.example/api/x?code=Zq7SecretValue">this</a></p>',
+                             encoding="utf-8")
         self.fake.on("GET", r"/wit/workitems\?", {"value": [item(900)]})
         self.fake.on("POST", r"/comments\?", {"id": 33})
         code, _, err = self.run_main("comment", *ORG, "--id", "900", "--file", str(html_file))
         self.assertEqual((code, self.posts()), (1, []))
         self.assertIn("code", err)
+        self.assertNotIn("Zq7SecretValue", err)
 
     def test_update_fixes_mismatch_entry(self):
         ado_bug.upsert_entry(self.home, entry(501, kind="verify-mismatch", note="title: expected x"))
