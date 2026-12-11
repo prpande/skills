@@ -34,7 +34,9 @@ and write the `newrelic` section too.
 Run `rollout_state.py validate-config --folder <folder> --only schema_version,flag,contexts,newrelic`
 and stop on any problem. The whole-file validation waits for `modes/plan.md`
 section 5, once the gates exist. Then run `ld_served.py` on the internal,
-excluded and sampled contexts.
+excluded and sampled contexts, with a 10-minute tool timeout (600000 ms);
+it stops itself at 9 minutes. Read its exit codes as `modes/step.md`
+step 4 does: `"complete": false` is never a pass.
 
 Once the gates exist and where traffic allows, run the `new-path-site-share`
 gate from `references/config.example.json` over the last day:

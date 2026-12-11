@@ -136,8 +136,9 @@ If the user strikes the grant, set `"flag_off_grant": false` before running
 2. **Production:** `ld_step.py init --folder <folder> --quote "<approval quote>" --owner-id <owner-id>`.
    `init` refuses unless `<owner-id>` holds the lease. If someone has ramped the flag since section 1, `init` refuses: the flag
    is on and already serves the new path. Switch to `modes/adopt.md`.
-3. **Served values:** `ld_served.py --config <folder>/config.json`. Internal
-   contexts must get the new path.
+3. **Served values:** `ld_served.py --config <folder>/config.json`, with a
+   10-minute tool timeout (600000 ms). Internal contexts must get the new
+   path. Read its exit codes as `modes/step.md` step 4 does.
 4. **The 1% step:** `modes/step.md`, with `how go` and the approval quote.
 
 ## 8. Arm the schedule and the watchdog

@@ -600,6 +600,21 @@ class VerdictAndMainTests(unittest.TestCase):
         self.assertEqual(code, 5)
         self.assertEqual(json.loads(out)["verdict"], "empty")
 
+    def test_window_with_no_flag_path_rows_and_a_wrong_host_gate_is_empty(self):
+        errors = HardTests().gate()
+        nr = fakes.FakeNr(lambda q, s, u: [] if "FACET host" in q else HardTests().rows({}, total=0)(q, s, u))
+        code, out = self.run_main(config(gates=[errors, HardTests.WRONG_HOST_GATE]), nr)
+        self.assertEqual(code, 5)
+        self.assertEqual(json.loads(out)["verdict"], "empty")
+
+    def test_empty_never_hides_an_unavailable_or_capped_wrong_host_gate(self):
+        no_rows = {"role": "errors", "result": "short", "n": 0}
+        unavailable = {"role": "wrong_host", "result": "thin", "n": None}
+        below_min_n = {"role": "wrong_host", "result": "thin", "n": 5, "hosts": [{"host": "h", "bad": 3, "n": 5}]}
+        self.assertEqual(nr_gate.verdict([no_rows, unavailable]), "thin")
+        self.assertEqual(nr_gate.verdict([no_rows, below_min_n]), "thin")
+        self.assertEqual(nr_gate.verdict([dict(no_rows, n=3), dict(unavailable, hosts=[])]), "thin")
+
     def test_short_window_exits_4(self):
         nr = fakes.FakeNr(lambda q, s, u: [{"value": 1, "n": 3}])
         cfg = self.two_gates()

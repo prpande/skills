@@ -44,7 +44,9 @@ parts and writes what it decided into the check report.
    network errors are above half its calls, with n ≥ `min_n`, gives
    `hard`. A wrong host fails everything. With no failing host in view, an
    empty result or a facet at its `LIMIT` is `thin`, because a bad host
-   may sit past the limit. Rows without `value` and `n` exit 64.
+   may sit past the limit. In a window where every errors gate counts 0
+   flag-path rows, an empty wrong-host result is expected and the window
+   stays `empty`. Rows without `value` and `n` exit 64.
    - **List only hosts the new path calls and the old path does not.** The
      query counts the service's Span traffic to those hosts: custom
      transaction attributes such as the flag-path marker are not on Span

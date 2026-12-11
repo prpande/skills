@@ -37,7 +37,7 @@ def _pooled_evidence(state, since_flip, flip, watched_from, last):
         return True, "every check since the flip had min_n"
     pooled = [p for p in state.get("pooled", []) if flip <= p["start"] <= watched_from]
     if not pooled:
-        return False, "short checks since the flip and no pooled check over the step"
+        return False, "short or empty checks since the flip and no pooled check over the step"
     newest = pooled[-1]
     span = f"pooled check {rm_common.iso_z(newest['start'])} to {rm_common.iso_z(newest['end'])}: {newest['verdict']}"
     if last is None or newest["end"] < last["end"]:

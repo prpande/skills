@@ -336,10 +336,14 @@ def verdict(results):
         return "hard"
     if any(r["result"] == "fail" for r in results):
         return "trip"
-    if not results or any(r["result"] == "thin" for r in results):
+    if not results:
         return "thin"
     flag_rows = [r.get("n") for r in results if r.get("role") == "errors"]
-    if flag_rows and all(n == 0 for n in flag_rows):
+    no_flag_rows = bool(flag_rows) and all(n == 0 for n in flag_rows)
+    thin = [r for r in results if r["result"] == "thin"]
+    if thin and not (no_flag_rows and all(r.get("role") == "wrong_host" and r.get("hosts") == [] for r in thin)):
+        return "thin"
+    if no_flag_rows:
         return "empty"
     if any(r["result"] == "short" for r in results):
         return "short"
