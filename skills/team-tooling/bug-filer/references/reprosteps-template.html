@@ -1,0 +1,22 @@
+<h3>Summary</h3>
+<p>LedgerClient 2.3.1 retries an HTTP 409 until the caller's timeout, so a conflicting write surfaces as a timeout instead of a conflict. Every service on 2.3.x is exposed.</p>
+<h3>Steps to reproduce</h3>
+<ol>
+<li>Reference LedgerClient 2.3.1.</li>
+<li>Call <code>LedgerClient.PostEntry</code> with a key that already exists, so the service answers 409.</li>
+<li>Observe the call returning only when the 30 second timeout fires.</li>
+</ol>
+<h3>Actual</h3>
+<ul>
+<li><code>RetryPolicy.ShouldRetry</code> treats every 4xx as transient: <a href="https://github.com/acme/ledger-client/blob/0123456789abcdef0123456789abcdef01234567/src/RetryPolicy.cs#L42">RetryPolicy.cs#L42</a></li>
+</ul>
+<h3>Expected</h3>
+<ul>
+<li>A 409 is not retried; the caller gets a conflict error it can handle.</li>
+</ul>
+<h3>Impact</h3>
+<p>Checkout returns 504 instead of 409 when a duplicate entry is posted, and the user waits 30 seconds. Our dependent work: the checkout retry PBI. Production sightings: none found in the last 7 days of checkout logs.</p>
+<h3>Related</h3>
+<p>The 412 path in the same method looks like it has the same retry; not checked.</p>
+<hr>
+<p>Found while integrating checkout with LedgerClient; reproduced with a stub HTTP handler returning 409 against 2.3.1.</p>
