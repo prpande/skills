@@ -901,6 +901,25 @@ def _created_id(draft: dict) -> int | None:
     return int(value) if isinstance(value, str) and value.isdigit() else None
 
 
+CREATE_CLOCK_SKEW = datetime.timedelta(minutes=5)
+
+
+def _searched_id_problem(draft: dict, item: dict) -> str | None:
+    # A draft with both markers got its created_id by hand after an exit-6 search.
+    fields = item.get("fields", {})
+    id = item.get("id")
+    if (fields.get("System.Title") or "").strip() != draft["title"].strip():
+        return f"bug {id} is titled {fields.get('System.Title')!r}, not the draft's title"
+    try:
+        attempted = datetime.datetime.fromisoformat(str(draft["create_attempted"])).astimezone(datetime.timezone.utc)
+        created = datetime.datetime.fromisoformat(fields["System.CreatedDate"].replace("Z", "+00:00"))
+    except (KeyError, AttributeError, ValueError):
+        return f"cannot compare bug {id}'s creation time with create_attempted {draft['create_attempted']!r}"
+    if created < attempted - CREATE_CLOCK_SKEW:
+        return f"bug {id} was created at {created:%Y-%m-%d %H:%M} UTC, before this draft's create ran"
+    return None
+
+
 def cmd_create(args) -> int:
     path = pathlib.Path(args.draft)
     draft = _read_draft(path)
@@ -949,7 +968,14 @@ def cmd_update(args) -> int:
     if created_id != args.id:
         raise CliExit(1, f"draft was filed as {created_id}, not {args.id}; update only the bug this draft created")
     client = make_client(args.org, args.project)
-    _patch(client, args.id, build_update_patch(draft, _readback(client, args.id)))
+    current = _readback(client, args.id)
+    if draft.get("create_attempted"):
+        problem = _searched_id_problem(draft, current)
+        if problem:
+            raise CliExit(1, f"bug not updated: {problem}; check the id dupes found before writing it as created_id")
+        draft = {key: value for key, value in draft.items() if key != "create_attempted"}
+        _write_draft(pathlib.Path(args.draft), draft)
+    _patch(client, args.id, build_update_patch(draft, current))
     _announce(args, args.id)
     failures: list[str] = []
     item = None

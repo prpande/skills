@@ -1157,6 +1157,44 @@ class WriteCommandTests(AdoTestCase):
             self.assertEqual(code, 1, junk)
         self.assertEqual(len([r for r in self.fake.requests if r["method"] == "PATCH"]), patches)
 
+    def recovered_update(self, attempted, **fields):
+        self.fake.on("GET", r"/wit/workitems\?", {"value": [readback(draft(), **fields)]})
+        self.fake.on("PATCH", r"/wit/workitems/501\?", {"id": 501})
+        self.fake.on("GET", r"/wit/workItems/501/comments\?", {"totalCount": 0, "comments": []})
+        path = self.write_draft(draft(created_id=501, create_attempted=attempted))
+        code, _, err = self.run_main("update", *ORG, "--id", "501", "--draft", str(path))
+        patched = [r for r in self.fake.requests if r["method"] == "PATCH"]
+        return code, err, patched, json.loads(path.read_text(encoding="utf-8"))
+
+    def test_update_of_searched_id_accepts_matching_bug_created_after_attempt(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        attempted = datetime.datetime.now().isoformat(timespec="seconds")
+        code, _, patched, saved = self.recovered_update(
+            attempted, **{"System.CreatedDate": (now + datetime.timedelta(seconds=40)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")})
+        self.assertEqual((code, len(patched)), (0, 1))
+        self.assertNotIn("create_attempted", saved)
+        self.assertEqual(saved["created_id"], 501)
+
+    def test_update_of_searched_id_refuses_other_title_or_older_bug(self):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        attempted = datetime.datetime.now().isoformat(timespec="seconds")
+        after = (now + datetime.timedelta(seconds=40)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        before = (now - datetime.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cases = {"title": (attempted, {"System.Title": "Some other bug", "System.CreatedDate": after}),
+                 "created": (attempted, {"System.CreatedDate": before}),
+                 "no created date": (attempted, {}),
+                 "bad marker": ("yesterday", {"System.CreatedDate": after})}
+        for name, (marker, fields) in cases.items():
+            with self.subTest(name):
+                self.fake = FakeAdo()
+                opener = mock.patch.object(ado_bug, "_OPENER", self.fake)
+                opener.start()
+                self.addCleanup(opener.stop)
+                code, err, patched, saved = self.recovered_update(marker, **fields)
+                self.assertEqual((code, patched), (1, []))
+                self.assertIn("501", err)
+                self.assertIn("create_attempted", saved)
+
     def test_update_without_ledger_row_writes_full_row(self):
         commented = readback(draft())
         commented["fields"]["System.CommentCount"] = 3

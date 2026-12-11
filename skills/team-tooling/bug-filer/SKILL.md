@@ -150,8 +150,11 @@ read back, and ledgered. Exit 4: the bug exists but differs from the draft
 id. Exit 1, or exit 5 with an HTTP 4xx: nothing was created; fix the draft
 and lint again. Exit 6: ADO may have created the bug before the connection
 dropped. Run `dupes --term "<exact title>"`; if the bug is there, put its id
-in the draft as `created_id` and continue with `update`. If it is not,
-remove `create_attempted` from the draft and run `create` once more.
+in the draft as `created_id`, leave `create_attempted` in place, and continue
+with `update`. `update` refuses an id whose title differs from the draft's or
+that was created before `create_attempted`, then clears the marker. If the
+bug is not there, remove `create_attempted` from the draft and run `create`
+once more.
 
 ### 8. Slack ask
 
