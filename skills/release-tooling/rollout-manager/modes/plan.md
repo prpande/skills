@@ -12,8 +12,10 @@ before it ramps. It is not the size of the PR.
 ## 1. Create the folder and read the flag live
 
 1. Pick the rollout folder (`references/rollout-folder.md`) and create it.
-2. Write `config.json` with the `flag` section first, then run:
+2. Write `config.json` with `schema_version` and the `flag` section first, then check it and read the flag.
+   Stop on any problem, fix it and rerun:
    ```
+   python "<skill>/scripts/rollout_state.py" validate-config --folder "<folder>" --only schema_version,flag
    python "<skill>/scripts/ld_state.py" --config "<folder>/config.json"
    ```
 3. If the moving part or any rule serves the new path to anyone outside
@@ -41,6 +43,17 @@ Find the daily volume per affected endpoint and the daily peak hour. Set
 write path with too little volume for rates gets the write-path gate in
 `references/gates.md`.
 
+From the volume, write down in the plan:
+- `hard.min_rows_for_rate`, which every config sets. Propose 1,000: below
+  that, a 0.1% rate is one error, not a rate;
+- the hard rule as it applies: with fewer than `hard.min_rows_for_rate`
+  flag-path rows per window, an error trips but only errors at 2+ sites
+  turn the flag off. If no window at any step reaches that many rows, say
+  that the rate prong never fires for this flag;
+- the steps whose windows will be `short`, and how many days each needs to
+  reach every gate's `min_n` across the step. Those steps wait for the
+  user's go until a pooled check is clean.
+
 ## 4. Build the ladder from duration and impact
 
 - **Steps.** Default: 1 → 10 → 25 → 50 → 75 → 100. `low` impact may drop
@@ -61,12 +74,28 @@ write path with too little volume for rates gets the write-path gate in
 
 - **Gates:** the core gate from `references/gates.md`, on the endpoints the
   change touches, plus an extra for each thing the change can break without
-  a 500. Say why each extra exists.
+  a 500. Say why each extra exists. The wrong-host gate lists only hosts
+  the new path calls and the old path does not; name them and how you
+  know, or leave the gate out when there are none.
+- **Wider-outage check:** give each errors gate an `old_path` (the same
+  error query and row count on traffic not on the new path) and a
+  `downstream` entry for each downstream API the new path calls whose
+  errors it counts. Before writing a `downstream` entry, run its query and
+  show that the API's own telemetry carries a caller attribute that
+  separates this service from other callers, with the values that go in
+  `self`. Leave an API out when it has none, and say so in the plan.
 - **Contexts:** the internal and excluded contexts, plus a sample source
   that yields real bucket keys and the attributes the flag's rules test.
 - **Test environment:** ask which environment step 0 is rehearsed on, and
   put its key in `flag.test_environments`. `ld_step.py` refuses any
   `--environment` not listed there.
+- **Validate the whole config first:**
+  `rollout_state.py validate-config --folder <folder>`. Exit 64 lists
+  every problem (missing keys, placeholder values such as `<identifier>`
+  markers, `REPLACE`/`TODO`/`CHANGEME`, `example-` prefixes and all-zero ids,
+  malformed gates, a gate account that `newrelic.accounts` does not
+  define). Fix them all before
+  running any gate.
 - **Run every gate query once now,** over yesterday, to check that it parses
   and returns the shape its source kind expects. A gate that has never run
   is not a gate.
@@ -114,8 +143,9 @@ If the user strikes the grant, set `"flag_off_grant": false` before running
 2. **Production:** `ld_step.py init --folder <folder> --quote "<approval quote>" --owner-id <owner-id>`.
    `init` refuses unless `<owner-id>` holds the lease. If someone has ramped the flag since section 1, `init` refuses: the flag
    is on and already serves the new path. Switch to `modes/adopt.md`.
-3. **Served values:** `ld_served.py --config <folder>/config.json`. Internal
-   contexts must get the new path.
+3. **Served values:** `ld_served.py --config <folder>/config.json`, with a
+   10-minute tool timeout (600000 ms). Internal contexts must get the new
+   path. Read its exit codes as `modes/step.md` step 4 does.
 4. **The 1% step:** `modes/step.md`, with `how go` and the approval quote.
 
 ## 8. Arm the schedule and the watchdog

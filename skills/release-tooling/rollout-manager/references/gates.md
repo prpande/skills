@@ -18,23 +18,71 @@ parts and writes what it decided into the check report.
      routes that never read the flag, in the same hours. Write that evidence
      into the entry. Adding an exclusion changes `config.json`, so automatic
      steps stop until the user re-approves.
-   - **Verdict:** countable rows at 2+ sites, or above `hard.max_rate_pct`
-     (0.1%) of flag-path rows in the interval, give `hard`. Every counted
+   - **Verdict:** countable rows at 2+ sites give `hard`. So does a rate
+     above `hard.max_rate_pct` (0.1%) of flag-path rows, but only in an
+     interval with at least `hard.min_rows_for_rate` flag-path rows. Below
+     that, one error is not a rate. The key has no default: without it the
+     gate exits 64 unless the site prong already gives `hard`. Every counted
      code feeds that rule, 4xx included, so a 4xx code in the query can
      switch the flag off under the grant. List only 4xx codes the change
      could cause that never occur in ordinary traffic. Any count above
-     the gate's `threshold` (0 by default) gives a trip. No flag-path rows
-     in the interval (`n_source` empty or 0) gives `thin`, whatever `min_n` is.
+     the gate's `threshold` (0 by default) gives a trip, at any volume, even
+     when the count query is capped. With
+     no such count, fewer flag-path rows than `min_n`, or none at all
+     (`n_source` empty or 0), give `short`. When every errors gate counts 0
+     flag-path rows and nothing else failed or hit a cap, the window's
+     verdict is `empty`.
      Errors at 2+ sites give `hard` even when the `n_source` query is
      unavailable or rejected; the total and rate are then reported as unknown.
+     An `n_source` result at its LIMIT is treated as an unknown total too, and
+     the gate is `thin` unless it already failed.
+     A count above the threshold fails the gate in that case too, with the
+     rate unknown. An errors row with a value above 0 and no `facet` exits 64.
+     For the other rules, a `min_n` above 0 with no `n` column exits 64.
      Likewise, once `hard` is established, an exclusion-count query that is
      unavailable or rejected does not undo it; that exclusion is listed with
      a null count and its own error.
+   - **Wider-outage check:** a per-window `hard` becomes a trip, with an
+     `outage` note in the result, when the same errors show up beyond the
+     new path. A trip still blocks the step and notifies the user; only the
+     automatic flag-off is held back. Either signal is enough:
+     - `old_path`: the same error query on traffic not on the new path
+       (`source`, a facet on the site with `{exclusions}`) and its row count
+       (`n_source`). An outage when its errors sit at `hard.min_sites` or
+       more sites and its rate is at least half the new path's rate.
+     - `downstream`: one entry per downstream API the new path calls, each
+       with `name`, `self` (the caller facet values that are this service),
+       `min_n`, and a `source` faceted on the caller with `AS value` (errors)
+       and `AS n` (calls). An outage when the other callers made at least
+       `min_n` calls with some errors, their error rate is at least half of
+       this service's rate on that API, and this service's failed calls to
+       the API number at least half the counted flag-path errors, so the API
+       can explain them.
+     A query that fails, a capped facet, an unknown flag-path total, or
+     missing rows on either side leaves `hard` as it is. Pooled runs and
+     windows that are not `hard` run neither query. `old_path` loses power
+     as the step nears 100%, because little traffic is left on the old
+     path; `downstream` keeps working there.
 2. **Wrong-host backstop** (`role: wrong_host`). A host whose 503s or
-   network errors are above half its flag-path calls, with n ≥ `min_n`,
-   gives `hard`. A wrong host fails everything. With no failing host in
-   view, an empty result or a facet at its `LIMIT` is `thin`, because a bad
-   host may sit past the limit. Rows without `value` and `n` exit 64.
+   network errors are above half its calls, with n ≥ `min_n`, gives
+   `hard`. A wrong host fails everything. With no failing host in view, an
+   empty result or a facet at its `LIMIT` is `thin`, because a bad host
+   may sit past the limit. In a window where every errors gate counts 0
+   flag-path rows, an empty wrong-host result is expected and the window
+   stays `empty`. Rows without `value` and `n` exit 64. The source must be
+   a `facet` source with a FACET clause on the host, so each row is one host.
+   - **List only hosts the new path calls and the old path does not.** The
+     query counts the service's Span traffic to those hosts: custom
+     transaction attributes such as the flag-path marker are not on Span
+     events, so a Span query filtered to the flag path is always empty.
+     Because only the new path calls a listed host, every call counted is
+     the new path's, and a failing listed host is the new path's failure.
+   - **Never list a host both paths call.** An outage there that only the
+     old path meets would read as `hard` and turn the flag off, and a new
+     path failing against it stays under half of the host's calls at every
+     automatic step. The error and latency gates judge shared hosts. When
+     the new path calls no host of its own, leave the gate out and say so
+     in the plan.
 3. **Latency against a like-for-like baseline** (`role: latency`,
    `max_ratio_vs_baseline`).
    - **What is compared:** flag-path p95 in the window against the same
@@ -66,6 +114,15 @@ step. Leaks are flag-off sites reaching the new path, or flag-on sites
 reaching the old path. Leaks stay under a plan threshold, 3% by default,
 using `max_share` with an absolute `threshold`. Cached flag values cause a
 little leakage.
+
+`references/config.example.json` ships `new-path-site-share`: distinct
+sites on the new path over all distinct sites, scored by `max_share` with
+`threshold_factor` 1.5, so the share may not exceed 1.5 times the step,
+widened for sampling noise and never below one site (see Rule results). At
+40 sites and a 1% step it passes up to 2 sites and fails at 3, which
+chance gives in under 1% of windows (about 0.8%), while a real leak of many sites
+still fails. At high steps the cap passes everything; the leak check above
+needs an absolute `threshold` and a source that counts the leaking sites.
 
 ## Extras (per change, written at plan time)
 
@@ -99,7 +156,11 @@ approves. Record every created id, then read each one back.
 
 - Set `"ranking": true` on a facet source when only the top rows matter.
   Without it, a facet that returns exactly its `LIMIT` rows (10 when no
-  LIMIT, 5,000 for MAX) is capped, and the gate's result is `thin`.
+  LIMIT, 5,000 for MAX) is capped, and the gate's result is `thin`. A capped
+  `max_count` or errors count already above its threshold fails instead:
+  the rows seen are enough to trip it. An errors gate with `old_path` or
+  `downstream` takes no `ranking: true` on any of its sources: the
+  wider-outage check needs to know when a count was cut off.
 - `baseline` takes `offset_hours` (168 = one week).
 
 ### Placeholders
@@ -112,10 +173,19 @@ approves. Record every created id, then read each one back.
 
 ### Rule results
 
-- Below `min_n` on either side, the result is `thin`. It is not clean and not a trip.
+- Below `min_n` on either side, or with no rows, the result is `short`: too
+  few rows to judge this window, and nothing failed in it.
+- A `max_count` value above its threshold fails at any n, even when its
+  query is capped.
 - `max_rate` is `value / n × per`; `per` defaults to 1000.
 - `min_share` and `max_share` compare `value / n` with `threshold`, or with
-  `threshold_factor × step/100 × version_ceiling`.
+  a limit derived from the expected share `p = step/100 × version_ceiling`.
+  A derived limit allows for sampling noise of 3 standard deviations,
+  `3 × sqrt(p(1-p)/n)`: `min_share` passes at or above the lower of
+  `threshold_factor × p` and `p` minus that margin (never below 0);
+  `max_share` passes at or below the highest of `threshold_factor × p`,
+  `p` plus that margin, and one bucket (`1/n`). An absolute `threshold`
+  has no margin.
 
 ## Verdicts
 
@@ -124,7 +194,9 @@ approves. Record every created id, then read each one back.
 | `clean` | every gate passed with enough data, no cap hit | 0 |
 | `trip` | a gate failed; report "RULE TRIPPED"; the user decides | 1 |
 | `hard` | hard thresholds above; flag-off under the grant | 2 |
-| `thin` | too little data, a cap hit, or no gates; not clean, not a trip | 3 |
+| `thin` | a cap hit, New Relic unavailable, a wrong-host result it cannot judge, or no gates; not clean, not a trip | 3 |
+| `short` | nothing failed, and at least one gate had fewer rows than `min_n`; the window counts as checked, and the step needs a clean pooled check | 4 |
+| `empty` | nothing failed or hit a cap, and every errors gate's `n_source` counted 0 flag-path rows: the new path was dark or New Relic received nothing. The window counts as checked, never as clean or short, and no automatic step follows it | 5 |
 
 A gate whose query is rejected, or that lacks a required key such as `source`,
 exits 64 with no verdict, unless another gate already gave `hard`. Then the
@@ -135,8 +207,40 @@ The session can disagree with a script verdict only by recording a
 `--session-verdict` with a `--reason`. A script `trip` or `hard` opens a trip
 whatever the session verdict says, so the next step still needs the user's
 go. To stop a cause tripping again, add an exclusion to the config, which
-needs re-approval. The session never records `clean` over `thin`, and
-`rollout_state.py` refuses it.
+needs re-approval. The session never records `clean` over `thin`, `short`
+or `empty`, nor `short` over `thin` or `empty`, and `rollout_state.py`
+refuses each.
+
+## Pooled check
+
+A low-volume step has `short` or `empty` windows. Before an automatic step
+after one,
+`policy.py` needs a clean pooled check: `nr_gate.py --pooled` over the whole
+step, from the flip (at or before plan approval, for an adopted step) to the
+last window's end, recorded with `rollout_state.py record-pooled`. The newest
+pooled check that starts in that range decides, and it must end at or after
+the last full window. A pooled `short` means the step still lacks rows, so it
+waits for the user's go. A pooled `trip` or `hard` opens a trip, unless a
+pooled check already opened one as bad or worse for the step, open or
+resolved: the same evidence stays in every later pooled span, and the step
+waits for the user's go either way. A pooled `hard` never runs a
+flag-off under the grant; only a window's own check does.
+
+`--pooled` changes how gates are judged:
+- Errors gates judge only the rate prong: `hard` when the count over the
+  total is above `hard.max_rate_pct` with a total of at least
+  `hard.min_rows_for_rate`. The site-count prong is not judged.
+- `max_count` gates pass with "counts are judged per window".
+- Other rules run as in a window.
+- Any gate whose span starts before `newrelic.retention_days` is `short`,
+  so a step that runs past retention waits for the user's go. For a
+  `max_ratio_vs_baseline` gate the span includes its baseline window.
+- The output carries `pooled: true`.
+
+`record-pooled` refuses a start outside the range from the current flip to
+the point the step's evidence starts counting (the flip, or plan approval for
+an adopted step), and an end that is not after the newest pooled check's end
+for this step.
 
 ## NRQL rules `nr_gate.py` enforces
 

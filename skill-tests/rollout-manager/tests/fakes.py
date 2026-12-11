@@ -72,6 +72,10 @@ class FakeLd:
         self.evaluator = evaluator
         self.audit = audit or []
         self.fail = None
+        self.fail_evaluate = None
+        self.rate_limited_evaluations = set()
+        self.rate_limit_body = '{"code":"rate_limited","message":"Rate limit exceeded"}'
+        self.evaluations = 0
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
@@ -79,6 +83,13 @@ class FakeLd:
             code, out = self.fail
             return done(out, code)
         verb = argv[1:3]
+        if verb == ["contexts", "evaluate-instance"]:
+            self.evaluations += 1
+            if self.fail_evaluate:
+                code, out = self.fail_evaluate
+                return done(out, code)
+            if self.evaluations in self.rate_limited_evaluations:
+                return done(self.rate_limit_body, 1)
         if verb == ["flags", "get"]:
             return done(json.dumps(self.flag))
         if verb == ["flags", "update"]:
@@ -197,7 +208,7 @@ def example_config(**overrides):
                      "sample_size": 200},
         "newrelic": {"accounts": {"main": "0"}, "retention_days": 8},
         "gates": [],
-        "hard": {"min_sites": 2, "max_rate_pct": 0.1, "wrong_host_share": 0.5},
+        "hard": {"min_sites": 2, "max_rate_pct": 0.1, "min_rows_for_rate": 1000, "wrong_host_share": 0.5},
         "exclusions": [],
         "flag_off_grant": True, "rollback_lag_measured": False,
         "hold_at_100_days": 14,
