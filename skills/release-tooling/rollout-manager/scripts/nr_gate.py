@@ -285,12 +285,15 @@ def errors_check(gate, since, until, *, config, query_fn, pooled=False):
     sites = sorted(str(r.get("facet")) for r in counted["rows"] if (r.get("value") or 0) > 0)
     hard_by_sites = not pooled and len(sites) >= hard_cfg["min_sites"]
     try:
-        total = run_source(gate["n_source"], since, until, query_fn=query_fn)["value"] or 0
+        denominator = run_source(gate["n_source"], since, until, query_fn=query_fn)
     except (rm_common.Unavailable, rm_common.UsageError) as error:
         if not hard_by_sites and (pooled or count <= threshold):
             raise
         total = None
         denominator_problem = "rejected" if isinstance(error, rm_common.UsageError) else "unavailable"
+    else:
+        total = None if denominator["capped"] else denominator["value"] or 0
+        denominator_problem = "hit its LIMIT"
     min_rows = hard_cfg.get("min_rows_for_rate")
     if min_rows is None and not hard_by_sites:
         raise rm_common.UsageError(f"gate {gate['name']}: config has no hard.min_rows_for_rate")
@@ -329,7 +332,7 @@ def errors_check(gate, since, until, *, config, query_fn, pooled=False):
             excluded.append({"reason": e["reason"], "count": excluded_count})
     if failure_established:
         outcome = "fail"
-    elif counted["capped"]:
+    elif counted["capped"] or total is None:
         outcome = "thin"
     elif total == 0 or _short(total, gate.get("min_n", 0)):
         outcome = "short"

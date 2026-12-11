@@ -673,6 +673,31 @@ class HardTests(unittest.TestCase):
         self.assertIn("; downstream ledger: other callers at 0.300% of 20000 calls vs ours 0.100%, "
                       "looks like a wider outage", result["detail"])
 
+    def capped_total_gate(self, gate):
+        gate["n_source"] = {"kind": "facet", "query": self.TOTAL.replace("SINCE", "FACET site LIMIT 2 SINCE")}
+        return gate
+
+    def capped_total_rows(self, base):
+        def rows(q, s, u):
+            if "WHERE flag" in q:
+                return [{"facet": "a", "value": 400}, {"facet": "b", "value": 400}]
+            return base(q, s, u)
+        return rows
+
+    def test_capped_flag_path_total_keeps_hard_and_blocks_the_outage_downgrade(self):
+        gate = self.capped_total_gate(self.old_gate())
+        result, _ = evaluate(gate, self.capped_total_rows(self.old_rows({"s1": 1, "s2": 1}, {"o1": 3, "o2": 2})))
+        self.assertTrue(result["hard"])
+        self.assertIsNone(result["n"])
+        self.assertFalse(result["outage"]["downgraded"])
+        self.assertIn("LIMIT", result["detail"])
+
+    def test_pooled_capped_flag_path_total_is_thin_not_clean(self):
+        gate = self.capped_total_gate(self.gate())
+        result = self.pooled_evaluate(gate, self.capped_total_rows(self.rows({"s1": 1})))
+        self.assertEqual(result["result"], "thin")
+        self.assertEqual(nr_gate.verdict([result]), "thin")
+
     def test_unknown_flag_path_total_is_not_compared_downstream(self):
         nr = fakes.FakeNr(self.down_rows({"us": (2, 1000), "billing": (30, 10000)}))
         nr.fail_on = "WHERE flag"

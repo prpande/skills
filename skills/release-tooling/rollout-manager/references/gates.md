@@ -34,6 +34,8 @@ parts and writes what it decided into the check report.
      verdict is `empty`.
      Errors at 2+ sites give `hard` even when the `n_source` query is
      unavailable or rejected; the total and rate are then reported as unknown.
+     An `n_source` result at its LIMIT is treated as an unknown total too, and
+     the gate is `thin` unless it already failed.
      A count above the threshold fails the gate in that case too, with the
      rate unknown. An errors row with a value above 0 and no `facet` exits 64.
      For the other rules, a `min_n` above 0 with no `n` column exits 64.
