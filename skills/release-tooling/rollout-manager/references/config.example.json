@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "flag": {
+    "project": "example-project",
+    "environment": "production",
+    "key": "enable-new-orders-path",
+    "kind": "backend",
+    "new_path_variation": true,
+    "test_environments": ["test"],
+    "moving_part": "fallthrough",
+    "rule_label": null,
+    "context_kind": "user",
+    "bucket_by": null,
+    "version_ceiling": 1.0
+  },
+  "ladder": {
+    "steps": [1, 10, 25, 50, 75, 100],
+    "dwell_hours": {"1": 24, "10": 24, "25": 24, "50": 48, "75": 24, "100": 336},
+    "auto_ceiling": 50,
+    "step_window_utc": "05:00-06:00",
+    "step_days": ["Mon", "Tue", "Wed", "Thu"]
+  },
+  "cadence": [
+    {"max_pct": 1, "hours": 1},
+    {"max_pct": 25, "hours": 2},
+    {"max_pct": 75, "hours": 6},
+    {"max_pct": 100, "hours": 24}
+  ],
+  "contexts": {
+    "internal": [{"key": "internal-site-1", "attributes": {}}],
+    "internal_targets": ["internal-site-1"],
+    "excluded": [{"key": "excluded-site-1", "attributes": {}}],
+    "sample": {
+      "nrql": "SELECT siteId FROM Transaction WHERE appName = 'orders-api' SINCE {since} UNTIL {until} LIMIT MAX",
+      "account": "main",
+      "key_field": "siteId",
+      "attribute_fields": {}
+    },
+    "sample_size": 200
+  },
+  "newrelic": {"accounts": {"main": "0000000"}, "retention_days": 9},
+  "gates": [
+    {
+      "name": "countable-500s",
+      "role": "errors",
+      "rule": "max_count",
+      "threshold": 0,
+      "min_n": 0,
+      "account": "main",
+      "source": {
+        "kind": "facet",
+        "query": "SELECT count(*) AS value FROM Transaction WHERE appName = 'orders-api' AND newPath IS TRUE AND httpResponseCode IN ('401', '403', '404', '500') {exclusions} FACET siteId LIMIT MAX SINCE {since} UNTIL {until}"
+      },
+      "n_source": {
+        "kind": "aggregate",
+        "query": "SELECT count(*) AS value FROM Transaction WHERE appName = 'orders-api' AND newPath IS TRUE SINCE {since} UNTIL {until}"
+      }
+    },
+    {
+      "name": "wrong-host",
+      "role": "wrong_host",
+      "min_n": 20,
+      "account": "main",
+      "source": {
+        "kind": "facet",
+        "query": "SELECT filter(count(*), WHERE httpResponseCode = '503' OR error.class LIKE '%Http%') AS value, count(*) AS n FROM Span WHERE newPath IS TRUE FACET peer.hostname LIMIT 50 SINCE {since} UNTIL {until}"
+      }
+    },
+    {
+      "name": "p95-vs-same-sites-last-week",
+      "role": "latency",
+      "rule": "max_ratio_vs_baseline",
+      "threshold": 1.5,
+      "min_n": 50,
+      "account": "main",
+      "source": {
+        "kind": "raw",
+        "query": "SELECT duration, siteId FROM Transaction WHERE appName = 'orders-api' AND newPath IS TRUE SINCE {since} UNTIL {until} LIMIT MAX",
+        "value_field": "duration",
+        "stat": "p95",
+        "sites_field": "siteId"
+      },
+      "baseline": {
+        "kind": "raw",
+        "query": "SELECT duration FROM Transaction WHERE appName = 'orders-api' AND siteId IN ({sites}) AND newPath IS NOT TRUE SINCE {since} UNTIL {until} LIMIT MAX",
+        "value_field": "duration",
+        "stat": "p95",
+        "offset_hours": 168
+      }
+    },
+    {
+      "name": "flag-path-share",
+      "role": "volume",
+      "rule": "min_share",
+      "threshold_factor": 0.7,
+      "min_n": 200,
+      "account": "main",
+      "source": {
+        "kind": "aggregate",
+        "query": "SELECT filter(count(*), WHERE newPath IS TRUE) AS value, count(*) AS n FROM Transaction WHERE appName = 'orders-api' SINCE {since} UNTIL {until}"
+      }
+    }
+  ],
+  "hard": {"min_sites": 2, "max_rate_pct": 0.1, "wrong_host_share": 0.5},
+  "exclusions": [],
+  "flag_off_grant": true,
+  "rollback_lag_measured": false,
+  "hold_at_100_days": 14
+}

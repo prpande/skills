@@ -16,6 +16,7 @@ User-level Claude Code skills maintained by @prpande.
 | [`contribution-log`](./skills/career-tooling/contribution-log/SKILL.md) | Local-first record of what the user delivered, captured at milestone moments; window-based `review` (week/month/cycle/quarter/year) with opt-in GitHub/ADO/Notion/Slack enrichment, and a `promo` mode for annual-review and promotion packages. |
 | [`human-reply`](./skills/team-tooling/human-reply/SKILL.md) | Draft, rewrite, or audit a Slack, GitHub, or Notion message in the user's own voice. A guided setup measures the user's real messages per channel, filters out AI-drafted ones, and writes a voice profile to the home folder. Text only, never posts. |
 | [`bug-filer`](./skills/team-tooling/bug-filer/SKILL.md) | File an Azure DevOps Bug in the owning team's area, written in that area's own style, after the user reviews the full draft; then draft a short Slack ask that links it. Keeps a local ledger and reports filed bugs' movement on demand (`/bug-filer status`). |
+| [`rollout-manager`](./skills/release-tooling/rollout-manager/SKILL.md) | Run a LaunchDarkly percentage rollout of a backend or app change from a Claude session: plan the ladder from duration and impact, check New Relic gates every interval, step automatically up to an approved ceiling, turn the flag path off on a hard failure, and adopt rollouts someone was stepping by hand. |
 
 ## Supporting library
 
@@ -40,6 +41,8 @@ Standalone prompts you can paste into a Claude conversation — no install step.
 - [2026-09-16 human-reply implementation plan](./docs/superpowers/plans/2026-09-16-human-reply.md)
 - [2026-12-06 bug-filer design](./docs/superpowers/specs/2026-12-06-bug-filer-design.md)
 - [2026-12-07 bug-filer implementation plan](./docs/superpowers/plans/2026-12-07-bug-filer.md)
+- [2026-12-07 rollout-manager design](./docs/superpowers/specs/2026-12-07-rollout-manager-design.md)
+- [2026-12-07 rollout-manager implementation plan](./docs/superpowers/plans/2026-12-07-rollout-manager.md)
 
 ## Installation
 
@@ -57,6 +60,7 @@ ln -s "$PWD/skills/team-tooling/squad-learnings"         "$HOME/.claude/skills/s
 ln -s "$PWD/skills/career-tooling/contribution-log"      "$HOME/.claude/skills/contribution-log"
 ln -s "$PWD/skills/team-tooling/human-reply"             "$HOME/.claude/skills/human-reply"
 ln -s "$PWD/skills/team-tooling/bug-filer"               "$HOME/.claude/skills/bug-filer"
+ln -s "$PWD/skills/release-tooling/rollout-manager"      "$HOME/.claude/skills/rollout-manager"
 ```
 
 On Windows with Git Bash, use `cmd //c mklink /D` or copy:
@@ -73,6 +77,7 @@ cp -r skills/team-tooling/squad-learnings         "$HOME/.claude/skills/squad-le
 cp -r skills/career-tooling/contribution-log      "$HOME/.claude/skills/contribution-log"
 cp -r skills/team-tooling/human-reply             "$HOME/.claude/skills/human-reply"
 cp -r skills/team-tooling/bug-filer               "$HOME/.claude/skills/bug-filer"
+cp -r skills/release-tooling/rollout-manager      "$HOME/.claude/skills/rollout-manager"
 ```
 
 After installation, restart your Claude Code session. The skills appear in
