@@ -58,8 +58,13 @@ def decide(folder, *, now_ms, live_version):
     newest = list({(c["start"], c["end"]): c for c in state["checks"]}.values())
     since_flip = [c for c in newest if flip is not None and c["start"] >= flip]
     full = [c for c in since_flip if c["end"] - c["start"] >= cadence]
-    last = max(full, key=lambda c: c["end"]) if full else None
-    latest = max(since_flip, key=lambda c: c["end"]) if since_flip else None
+    recorded = {id(c): i for i, c in enumerate(state["checks"])}
+
+    def newest_end(check):
+        return check["end"], recorded[id(check)]
+
+    last = max(full, key=newest_end) if full else None
+    latest = max(since_flip, key=newest_end) if since_flip else None
     if last is None:
         clean = (False, "no full-interval check since the flip")
     elif rm_common.effective_verdict(last) not in PASSING:

@@ -54,7 +54,28 @@
       "n_source": {
         "kind": "aggregate",
         "query": "SELECT count(*) AS value FROM Transaction WHERE appName = '<app-name>' AND newPath IS TRUE SINCE {since} UNTIL {until}"
-      }
+      },
+      "old_path": {
+        "source": {
+          "kind": "facet",
+          "query": "SELECT count(*) AS value FROM Transaction WHERE appName = '<app-name>' AND newPath IS FALSE AND httpResponseCode IN ('401', '403', '404', '500') {exclusions} FACET siteId LIMIT MAX SINCE {since} UNTIL {until}"
+        },
+        "n_source": {
+          "kind": "aggregate",
+          "query": "SELECT count(*) AS value FROM Transaction WHERE appName = '<app-name>' AND newPath IS FALSE SINCE {since} UNTIL {until}"
+        }
+      },
+      "downstream": [
+        {
+          "name": "<downstream-api>",
+          "self": ["<our-caller-name>"],
+          "min_n": 50,
+          "source": {
+            "kind": "facet",
+            "query": "SELECT filter(count(*), WHERE http.statusCode >= 500) AS value, count(*) AS n FROM Span WHERE appName = '<downstream-app-name>' AND category = 'http' FACET caller.name LIMIT MAX SINCE {since} UNTIL {until}"
+          }
+        }
+      ]
     },
     {
       "name": "wrong-host",

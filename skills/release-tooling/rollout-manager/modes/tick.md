@@ -68,7 +68,11 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
       Add `--session-verdict <v> --reason "<why>"` only when your verdict
       differs. A script `trip` or `hard` opens a trip either way, so the
       next step waits for the user's go.
-   9. Script `trip`: push a notification and report "RULE TRIPPED".
+   9. Script `trip`: push a notification and report "RULE TRIPPED". When an
+      errors gate's result has `outage.downgraded` true, the window would
+      have been `hard` but the old path or a downstream API's other callers
+      show the same errors: say "looks like a wider outage, not the flag",
+      give its numbers, and ask the user whether to turn the flag off.
    10. Script `hard`: push a notification and report. If `off` ran under the
       grant, stop this rollout's tick.
 3. Once a step has had at least one full window:

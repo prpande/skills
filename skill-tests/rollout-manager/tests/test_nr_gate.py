@@ -458,8 +458,25 @@ class HardTests(unittest.TestCase):
         self.assertIsNone(result["excluded"][0]["count"])
         self.assertIn("rejected", result["excluded"][0]["error"])
 
+    def test_failed_exclusion_query_on_a_count_trip_that_is_not_hard_is_still_a_trip(self):
+        for problem in ("unavailable", "rejected"):
+            with self.subTest(problem):
+                rows = self.rows({"s1": 1}, total=500)
+
+                def query_fn(query):
+                    if "AND (a = 1)" in query:
+                        raise (rm_common.Unavailable if problem == "unavailable" else rm_common.UsageError)("boom")
+                    return rows(query, T, T + H)
+                result = nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=self.exclusion_cfg(),
+                                          query_fn=query_fn)
+                self.assertEqual(result["result"], "fail")
+                self.assertFalse(result["hard"])
+                self.assertEqual(nr_gate.verdict([result]), "trip")
+                self.assertIsNone(result["excluded"][0]["count"])
+                self.assertIn(problem, result["excluded"][0]["error"])
+
     def test_exclusion_count_rejected_without_hard_is_usage_error(self):
-        rows = self.rows({"s1": 1})
+        rows = self.rows({})
 
         def query_fn(query):
             if "AND (a = 1)" in query:
@@ -470,11 +487,251 @@ class HardTests(unittest.TestCase):
                              query_fn=query_fn)
 
     def test_exclusion_count_unavailable_without_hard_is_unavailable(self):
-        nr = fakes.FakeNr(self.rows({"s1": 1}))
+        nr = fakes.FakeNr(self.rows({}))
         nr.fail_on = "AND (a = 1)"
         with self.assertRaises(rm_common.Unavailable):
             nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=self.exclusion_cfg(),
                              query_fn=query_fn_from(nr))
+
+    OLD_FACET = "SELECT count(*) AS value FROM T WHERE status = 500 AND oldpath {exclusions} FACET site LIMIT MAX SINCE {since} UNTIL {until}"
+    OLD_TOTAL = "SELECT count(*) AS value FROM T WHERE oldtotal SINCE {since} UNTIL {until}"
+
+    def old_gate(self):
+        gate = self.gate()
+        gate["old_path"] = {"source": {"kind": "facet", "query": self.OLD_FACET},
+                            "n_source": {"kind": "aggregate", "query": self.OLD_TOTAL}}
+        return gate
+
+    def old_rows(self, flag_sites, old_sites, old_total=100000, total=100000):
+        flag = self.rows(flag_sites, total=total)
+
+        def rows(q, s, u):
+            if "oldtotal" in q:
+                return [{"value": old_total}]
+            if "oldpath" in q:
+                return [{"facet": site, "value": v} for site, v in old_sites.items()]
+            return flag(q, s, u)
+        return rows
+
+    def old_queries(self, nr):
+        return [q for q in nr.queries if "oldpath" in q or "oldtotal" in q]
+
+    def test_old_path_with_same_errors_downgrades_hard_to_trip(self):
+        result, _ = evaluate(self.old_gate(), self.old_rows({"s1": 1, "s2": 1}, {"o1": 3, "o2": 2}))
+        self.assertEqual(result["result"], "fail")
+        self.assertFalse(result["hard"])
+        self.assertEqual(nr_gate.verdict([result]), "trip")
+        self.assertEqual(result["outage"], {"old_count": 5, "old_sites": ["o1", "o2"], "old_total": 100000,
+                                            "old_rate_pct": 0.005, "flag_rate_pct": 0.002, "downgraded": True})
+        self.assertIn("old path shows the same errors: 5 at 2 sites, 0.005% of 100000 rows, "
+                      "so this looks like a wider outage, not the flag", result["detail"])
+
+    def test_downgraded_window_at_or_under_the_threshold_is_still_a_trip(self):
+        gate = self.old_gate()
+        gate["threshold"] = 10
+        result, _ = evaluate(gate, self.old_rows({"s1": 1, "s2": 1}, {"o1": 3, "o2": 2}))
+        self.assertEqual(result["result"], "fail")
+        self.assertEqual(nr_gate.verdict([result]), "trip")
+
+    def test_old_path_below_half_the_flag_rate_stays_hard(self):
+        result, _ = evaluate(self.old_gate(), self.old_rows({"s1": 1, "s2": 1}, {"o1": 1, "o2": 1}, old_total=1_000_000))
+        self.assertTrue(result["hard"])
+        self.assertEqual(nr_gate.verdict([result]), "hard")
+        self.assertFalse(result["outage"]["downgraded"])
+        self.assertIn("old path checked: not a wider outage", result["detail"])
+
+    def test_old_path_errors_at_one_site_stays_hard(self):
+        result, _ = evaluate(self.old_gate(), self.old_rows({"s1": 1, "s2": 1}, {"o1": 50}))
+        self.assertTrue(result["hard"])
+        self.assertFalse(result["outage"]["downgraded"])
+
+    def test_old_path_query_unavailable_stays_hard(self):
+        nr = fakes.FakeNr(self.old_rows({"s1": 1, "s2": 1}, {"o1": 3, "o2": 2}))
+        nr.fail_on = "oldpath"
+        result = nr_gate.evaluate(self.old_gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn_from(nr))
+        self.assertTrue(result["hard"])
+        self.assertFalse(result["outage"]["downgraded"])
+        self.assertIn("unavailable", result["outage"]["error"])
+        self.assertIn("old path query unavailable", result["detail"])
+        self.assertIn("hard stands", result["detail"])
+
+    def test_old_path_query_rejected_stays_hard(self):
+        rows = self.old_rows({"s1": 1, "s2": 1}, {"o1": 3, "o2": 2})
+
+        def query_fn(query):
+            if "oldtotal" in query:
+                raise rm_common.UsageError("newrelic rejected the query")
+            return rows(query, T, T + H)
+        result = nr_gate.evaluate(self.old_gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn)
+        self.assertTrue(result["hard"])
+        self.assertIn("rejected", result["outage"]["error"])
+        self.assertIn("old path query rejected", result["detail"])
+
+    def test_old_path_with_unknown_flag_path_total_stays_hard(self):
+        nr = fakes.FakeNr(self.old_rows({"s1": 1, "s2": 1}, {"o1": 3, "o2": 2}))
+        nr.fail_on = "WHERE flag"
+        result = nr_gate.evaluate(self.old_gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn_from(nr))
+        self.assertTrue(result["hard"])
+        self.assertFalse(result["outage"]["downgraded"])
+
+    def test_old_path_is_not_queried_when_pooled(self):
+        nr = fakes.FakeNr(self.old_rows({"s1": 1, "s2": 1}, {"o1": 3, "o2": 2}, total=1_000_000))
+        result = nr_gate.evaluate(self.old_gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn_from(nr),
+                                  pooled=True, now_ms=T + H)
+        self.assertEqual(self.old_queries(nr), [])
+        self.assertNotIn("outage", result)
+
+    def test_old_path_is_not_queried_when_window_is_not_hard(self):
+        result, nr = evaluate(self.old_gate(), self.old_rows({"s1": 1}, {"o1": 3, "o2": 2}))
+        self.assertFalse(result["hard"])
+        self.assertEqual(self.old_queries(nr), [])
+        self.assertNotIn("outage", result)
+
+    def test_gate_without_old_path_runs_no_old_path_query(self):
+        result, nr = evaluate(self.gate(), self.old_rows({"s1": 1, "s2": 1}, {"o1": 3, "o2": 2}))
+        self.assertTrue(result["hard"])
+        self.assertEqual(self.old_queries(nr), [])
+        self.assertNotIn("outage", result)
+
+    def test_old_path_source_gets_the_exclusions_clause(self):
+        cfg = self.exclusion_cfg()
+        _, nr = evaluate(self.old_gate(), self.old_rows({"s1": 1, "s2": 1}, {"o1": 3, "o2": 2}), cfg=cfg)
+        self.assertIn("AND NOT (a = 1)", next(q for q in nr.queries if "oldpath" in q))
+
+    def test_downgraded_window_with_failing_exclusion_query_is_still_a_trip(self):
+        nr = fakes.FakeNr(self.old_rows({"s1": 1, "s2": 1}, {"o1": 3, "o2": 2}))
+        nr.fail_on = "AND (a = 1)"
+        result = nr_gate.evaluate(self.old_gate(), T, T + H, step_pct=10, config=self.exclusion_cfg(),
+                                  query_fn=query_fn_from(nr))
+        self.assertTrue(result["outage"]["downgraded"])
+        self.assertFalse(result["hard"])
+        self.assertEqual(nr_gate.verdict([result]), "trip")
+        self.assertIsNone(result["excluded"][0]["count"])
+
+    DOWN = "SELECT count(*) AS value, count(*) AS n FROM Span WHERE downstreamq FACET caller LIMIT 50 SINCE {since} UNTIL {until}"
+
+    def down_gate(self, min_n=100, query=None, old_path=False):
+        gate = self.old_gate() if old_path else self.gate()
+        gate["downstream"] = [{"name": "ledger", "self": ["us", "us-canary"], "min_n": min_n,
+                               "source": {"kind": "facet", "query": query or self.DOWN}}]
+        return gate
+
+    def down_rows(self, callers, flag_sites=None, old_sites=None, old_total=100000):
+        base = self.old_rows(flag_sites or {"s1": 1, "s2": 1}, old_sites or {}, old_total=old_total)
+
+        def rows(q, s, u):
+            if "downstreamq" in q:
+                return [{"facet": c, "value": v, "n": n} for c, (v, n) in callers.items()]
+            return base(q, s, u)
+        return rows
+
+    def down_queries(self, nr):
+        return [q for q in nr.queries if "downstreamq" in q]
+
+    def test_downstream_other_callers_at_half_our_rate_downgrades_to_trip(self):
+        callers = {"us": (2, 1000), "us-canary": (0, 1000), "billing": (30, 10000), "web": (30, 10000)}
+        result, _ = evaluate(self.down_gate(), self.down_rows(callers))
+        self.assertEqual(result["result"], "fail")
+        self.assertFalse(result["hard"])
+        self.assertEqual(nr_gate.verdict([result]), "trip")
+        self.assertTrue(result["outage"]["downgraded"])
+        self.assertEqual(result["outage"]["downstream"], [{
+            "name": "ledger", "our_errors": 2, "our_n": 2000, "our_rate_pct": 0.1,
+            "other_errors": 60, "other_n": 20000, "other_rate_pct": 0.3, "downgraded": True}])
+        self.assertIn("; downstream ledger: other callers at 0.300% of 20000 calls vs ours 0.100%, "
+                      "looks like a wider outage", result["detail"])
+
+    def test_downstream_other_callers_below_half_our_rate_stays_hard(self):
+        callers = {"us": (10, 1000), "billing": (1, 10000)}
+        result, _ = evaluate(self.down_gate(), self.down_rows(callers))
+        self.assertTrue(result["hard"])
+        self.assertEqual(nr_gate.verdict([result]), "hard")
+        self.assertFalse(result["outage"]["downgraded"])
+        self.assertFalse(result["outage"]["downstream"][0]["downgraded"])
+        self.assertIn("; downstream ledger: not a wider outage", result["detail"])
+
+    def test_downstream_other_callers_below_min_n_stays_hard(self):
+        callers = {"us": (2, 1000), "billing": (5, 50)}
+        result, _ = evaluate(self.down_gate(min_n=100), self.down_rows(callers))
+        self.assertTrue(result["hard"])
+
+    def test_downstream_with_no_self_rows_stays_hard(self):
+        result, _ = evaluate(self.down_gate(), self.down_rows({"billing": (50, 10000)}))
+        self.assertTrue(result["hard"])
+        self.assertFalse(result["outage"]["downstream"][0]["downgraded"])
+
+    def test_downstream_other_callers_without_errors_stays_hard(self):
+        result, _ = evaluate(self.down_gate(), self.down_rows({"us": (2, 1000), "billing": (0, 10000)}))
+        self.assertTrue(result["hard"])
+
+    def test_downstream_query_unavailable_stays_hard(self):
+        nr = fakes.FakeNr(self.down_rows({"us": (2, 1000), "billing": (50, 10000)}))
+        nr.fail_on = "downstreamq"
+        result = nr_gate.evaluate(self.down_gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn_from(nr))
+        self.assertTrue(result["hard"])
+        entry = result["outage"]["downstream"][0]
+        self.assertFalse(entry["downgraded"])
+        self.assertIn("unavailable", entry["error"])
+        self.assertIn("; downstream ledger: query unavailable", result["detail"])
+
+    def test_downstream_query_rejected_stays_hard(self):
+        rows = self.down_rows({"us": (2, 1000), "billing": (50, 10000)})
+
+        def query_fn(query):
+            if "downstreamq" in query:
+                raise rm_common.UsageError("newrelic rejected the query")
+            return rows(query, T, T + H)
+        result = nr_gate.evaluate(self.down_gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn)
+        self.assertTrue(result["hard"])
+        self.assertIn("rejected", result["outage"]["downstream"][0]["error"])
+
+    def test_downstream_capped_facet_stays_hard(self):
+        query = self.DOWN.replace("LIMIT 50", "LIMIT 2")
+        callers = {"us": (2, 1000), "billing": (50, 10000)}
+        result, _ = evaluate(self.down_gate(query=query), self.down_rows(callers))
+        self.assertTrue(result["hard"])
+        entry = result["outage"]["downstream"][0]
+        self.assertFalse(entry["downgraded"])
+        self.assertIn("LIMIT", entry["error"])
+
+    def test_downstream_downgrades_when_old_path_says_no(self):
+        callers = {"us": (2, 1000), "billing": (30, 10000)}
+        result, _ = evaluate(self.down_gate(old_path=True), self.down_rows(callers, old_sites={"o1": 1}))
+        self.assertFalse(result["hard"])
+        self.assertEqual(nr_gate.verdict([result]), "trip")
+        self.assertTrue(result["outage"]["downgraded"])
+        self.assertEqual(result["outage"]["old_sites"], ["o1"])
+        self.assertTrue(result["outage"]["downstream"][0]["downgraded"])
+
+    def test_old_path_downgrades_when_downstream_says_no(self):
+        callers = {"us": (10, 1000), "billing": (1, 10000)}
+        result, _ = evaluate(self.down_gate(old_path=True), self.down_rows(callers, old_sites={"o1": 3, "o2": 2}))
+        self.assertFalse(result["hard"])
+        self.assertTrue(result["outage"]["downgraded"])
+        self.assertFalse(result["outage"]["downstream"][0]["downgraded"])
+
+    def test_downstream_not_queried_when_pooled(self):
+        callers = {"us": (2, 1000), "billing": (30, 10000)}
+        nr = fakes.FakeNr(self.down_rows(callers, flag_sites={"s1": 1, "s2": 1}))
+        result = nr_gate.evaluate(self.down_gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn_from(nr),
+                                  pooled=True, now_ms=T + H)
+        self.assertEqual(self.down_queries(nr), [])
+        self.assertNotIn("outage", result)
+
+    def test_downstream_not_queried_when_window_is_not_hard(self):
+        callers = {"us": (2, 1000), "billing": (30, 10000)}
+        result, nr = evaluate(self.down_gate(), self.down_rows(callers, flag_sites={"s1": 1}))
+        self.assertFalse(result["hard"])
+        self.assertEqual(self.down_queries(nr), [])
+        self.assertNotIn("outage", result)
+
+    def test_downgraded_by_downstream_with_failing_exclusion_query_is_still_a_trip(self):
+        nr = fakes.FakeNr(self.down_rows({"us": (2, 1000), "billing": (30, 10000)}))
+        nr.fail_on = "AND (a = 1)"
+        result = nr_gate.evaluate(self.down_gate(), T, T + H, step_pct=10, config=self.exclusion_cfg(),
+                                  query_fn=query_fn_from(nr))
+        self.assertEqual(nr_gate.verdict([result]), "trip")
+        self.assertIsNone(result["excluded"][0]["count"])
 
     def test_wrong_host_hard(self):
         gate = {"name": "host", "role": "wrong_host", "min_n": 20, "account": "main",

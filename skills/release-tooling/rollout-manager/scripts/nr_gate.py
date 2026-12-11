@@ -22,6 +22,7 @@ EXIT = {"clean": 0, "trip": 1, "hard": 2, "thin": 3, "short": 4, "empty": 5}
 RULES = ("max_count", "max_rate", "max_ratio_vs_baseline", "max_ratio_vs_control", "min_share", "max_share")
 SHARE_RULES = ("min_share", "max_share")
 SHARE_MARGIN_SIGMAS = 3
+OUTAGE_RATE_FACTOR = 0.5
 SOURCE_KEYS = ("source", "baseline", "control", "n_source")
 QUERY_REJECTED = re.compile(r"syntax error|nrql[_ ]syntax|parse error|failed to parse|invalid nrql|"
                             r"mismatched input|extraneous input|no viable alternative", re.I)
@@ -79,10 +80,19 @@ def require_limit_max(template):
         raise rm_common.UsageError(f"a raw query needs LIMIT MAX, or New Relic truncates it silently: {template}")
 
 
+def gate_sources(gate):
+    """(key, source) pairs for every source a gate carries, including the old_path ones."""
+    for key in SOURCE_KEYS:
+        yield key, gate.get(key)
+    old_path = gate.get("old_path")
+    if isinstance(old_path, dict):
+        for key in ("source", "n_source"):
+            yield f"old_path.{key}", old_path.get(key)
+
+
 def validate_config(config):
     for gate in config["gates"]:
-        for key in SOURCE_KEYS:
-            src = gate.get(key)
+        for _, src in gate_sources(gate):
             if isinstance(src, dict) and src.get("kind") == "raw":
                 require_limit_max(src["query"])
 
@@ -182,6 +192,74 @@ def _errors_source(gate, src, since, until, query_fn, exclusions):
     return result
 
 
+def _old_path_outage(gate, since, until, query_fn, clause, count, total, min_sites):
+    old_path = gate["old_path"]
+    try:
+        old = _errors_source(gate, old_path["source"], since, until, query_fn, clause)
+        if any((r.get("value") or 0) > 0 and "facet" not in r for r in old["rows"]):
+            raise rm_common.UsageError(f"gate {gate['name']}: old_path source needs a FACET on the site, rows have no facet")
+        old_total = run_source(old_path["n_source"], since, until, query_fn=query_fn)["value"] or 0
+    except (rm_common.Unavailable, rm_common.UsageError) as error:
+        problem = "rejected" if isinstance(error, rm_common.UsageError) else "unavailable"
+        return {"downgraded": False, "error": f"newrelic {problem}: {error}"}
+    old_count = old["value"] or 0
+    old_sites = sorted(str(r.get("facet")) for r in old["rows"] if (r.get("value") or 0) > 0)
+    old_rate = old_count / old_total * 100 if old_total else 0.0
+    flag_rate = count / total * 100 if total else None
+    wider = bool(total and old_total > 0 and len(old_sites) >= min_sites
+                 and old_rate >= OUTAGE_RATE_FACTOR * flag_rate)
+    return {"old_count": old_count, "old_sites": old_sites, "old_total": old_total,
+            "old_rate_pct": round(old_rate, 6), "flag_rate_pct": None if flag_rate is None else round(flag_rate, 6),
+            "downgraded": wider}
+
+
+def _old_path_note(outage):
+    if outage["downgraded"]:
+        return (f"; old path shows the same errors: {outage['old_count']} at {len(outage['old_sites'])} sites, "
+                f"{outage['old_rate_pct']:.3f}% of {outage['old_total']} rows, "
+                "so this looks like a wider outage, not the flag")
+    if "error" in outage:
+        return f"; old path query {outage['error'].removeprefix('newrelic ')}, hard stands"
+    return "; old path checked: not a wider outage"
+
+
+def _downstream_outage(gate, entry, since, until, query_fn):
+    name = entry["name"]
+    try:
+        result = run_source(entry["source"], since, until, query_fn=query_fn)
+        if any("n" not in r for r in result["rows"]):
+            raise rm_common.UsageError(f"gate {gate['name']}: downstream {name} rows need value and n (AS value, AS n)")
+    except (rm_common.Unavailable, rm_common.UsageError) as error:
+        problem = "rejected" if isinstance(error, rm_common.UsageError) else "unavailable"
+        return {"name": name, "downgraded": False, "error": f"newrelic {problem}: {error}"}
+    if result["capped"]:
+        return {"name": name, "downgraded": False, "error": "result hit its LIMIT, callers may be missing"}
+    own = set(entry["self"])
+    ours = [r for r in result["rows"] if str(r.get("facet")) in own]
+    others = [r for r in result["rows"] if str(r.get("facet")) not in own]
+    our_errors, our_n = sum(r.get("value") or 0 for r in ours), sum(r.get("n") or 0 for r in ours)
+    other_errors, other_n = sum(r.get("value") or 0 for r in others), sum(r.get("n") or 0 for r in others)
+    our_rate = our_errors / our_n * 100 if our_n else 0.0
+    other_rate = other_errors / other_n * 100 if other_n else 0.0
+    wider = (our_n > 0 and our_errors > 0 and other_n >= entry["min_n"] and other_errors > 0
+             and other_rate >= OUTAGE_RATE_FACTOR * our_rate)
+    return {"name": name, "our_errors": our_errors, "our_n": our_n, "our_rate_pct": round(our_rate, 6),
+            "other_errors": other_errors, "other_n": other_n, "other_rate_pct": round(other_rate, 6),
+            "downgraded": wider}
+
+
+def _downstream_note(entry):
+    name = entry["name"]
+    if "error" in entry:
+        if entry["error"].startswith("newrelic "):
+            return f"; downstream {name}: query {entry['error'].removeprefix('newrelic ')}, not judged"
+        return f"; downstream {name}: not judged, {entry['error']}"
+    if entry["downgraded"]:
+        return (f"; downstream {name}: other callers at {entry['other_rate_pct']:.3f}% of {entry['other_n']} calls "
+                f"vs ours {entry['our_rate_pct']:.3f}%, looks like a wider outage")
+    return f"; downstream {name}: not a wider outage"
+
+
 def errors_check(gate, since, until, *, config, query_fn, pooled=False):
     hard_cfg = config["hard"]
     exclusions = config.get("exclusions", [])
@@ -210,18 +288,33 @@ def errors_check(gate, since, until, *, config, query_fn, pooled=False):
     rate_pct = count / total * 100 if total else 0.0
     rate_counts = min_rows is not None and total is not None and total >= min_rows
     hard = hard_by_sites or (rate_counts and rate_pct > hard_cfg["max_rate_pct"])
+    window_was_hard = hard
+    outage = None
+    notes = ""
+    if hard and not pooled and ("old_path" in gate or "downstream" in gate):
+        outage = {"downgraded": False}
+        if "old_path" in gate:
+            outage = _old_path_outage(gate, since, until, query_fn, clause, count, total, hard_cfg["min_sites"])
+            notes += _old_path_note(outage)
+        entries = [_downstream_outage(gate, entry, since, until, query_fn) for entry in gate.get("downstream", [])]
+        if entries:
+            outage["downstream"] = entries
+            outage["downgraded"] = outage["downgraded"] or any(e["downgraded"] for e in entries)
+            notes += "".join(_downstream_note(e) for e in entries)
+        hard = not outage["downgraded"]
+    failure_established = window_was_hard or (not pooled and count > threshold)
     excluded = []
     for e in exclusions:
         try:
             excluded_count = _errors_source(gate, src, since, until, query_fn, f" AND ({e['where']})")["value"] or 0
         except (rm_common.Unavailable, rm_common.UsageError) as error:
-            if not hard:
+            if not failure_established:
                 raise
             problem = "rejected" if isinstance(error, rm_common.UsageError) else "unavailable"
             excluded.append({"reason": e["reason"], "count": None, "error": f"newrelic {problem}: {error}"})
         else:
             excluded.append({"reason": e["reason"], "count": excluded_count})
-    if hard or (not pooled and count > threshold):
+    if failure_established:
         outcome = "fail"
     elif counted["capped"]:
         outcome = "thin"
@@ -232,7 +325,11 @@ def errors_check(gate, since, until, *, config, query_fn, pooled=False):
     detail = (f"{count} countable errors at {len(sites)} sites, flag-path total and rate unknown: "
               f"denominator query {denominator_problem}" if total is None else
               f"{count} countable errors at {len(sites)} sites, {rate_pct:.3f}% of {total} flag-path rows")
-    return _result(gate, outcome, count, threshold, total, detail, hard=hard, sites=sites, excluded=excluded)
+    extra = {}
+    if outage is not None:
+        extra["outage"] = outage
+        detail += notes
+    return _result(gate, outcome, count, threshold, total, detail, hard=hard, sites=sites, excluded=excluded, **extra)
 
 
 def wrong_host_check(gate, since, until, *, config, query_fn):

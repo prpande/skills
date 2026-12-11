@@ -200,6 +200,15 @@ class PolicyTests(unittest.TestCase):
         decision = policy.decide(self.make(state_change=change), now_ms=NOW, live_version=7)
         self.assertEqual(self.failing(decision), ["pooled_evidence"])
 
+    def test_recheck_ending_with_the_last_full_window_is_the_latest(self):
+        def change(state):
+            end = state["last_end"]
+            state["checks"].append({"start": end - H, "end": end, "verdict": "empty", "session_verdict": None,
+                                    "reason": None, "report": "recheck.md"})
+        decision = policy.decide(self.make(state_change=change), now_ms=NOW, live_version=7)
+        self.assertFalse(decision["allowed"])
+        self.assertIn("last_check_clean", self.failing(decision))
+
     def test_newer_partial_clean_check_does_not_block(self):
         decision = policy.decide(self.make(state_change=self.add_partial_check("clean")), now_ms=NOW,
                                  live_version=7)

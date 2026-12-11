@@ -77,6 +77,13 @@ From the volume, write down in the plan:
   a 500. Say why each extra exists. The wrong-host gate lists only hosts
   the new path calls and the old path does not; name them and how you
   know, or leave the gate out when there are none.
+- **Wider-outage check:** give each errors gate an `old_path` (the same
+  error query and row count on traffic not on the new path) and a
+  `downstream` entry for each downstream API the new path calls whose
+  errors it counts. Before writing a `downstream` entry, run its query and
+  show that the API's own telemetry carries a caller attribute that
+  separates this service from other callers, with the values that go in
+  `self`. Leave an API out when it has none, and say so in the plan.
 - **Contexts:** the internal and excluded contexts, plus a sample source
   that yields real bucket keys and the attributes the flag's rules test.
 - **Test environment:** ask which environment step 0 is rehearsed on, and

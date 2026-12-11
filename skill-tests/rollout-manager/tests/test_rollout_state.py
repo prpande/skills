@@ -587,7 +587,8 @@ class ValidateConfigTests(Base):
         return [p["path"] for p in problems]
 
     FILLS = {"<app-name>": "orders-api", "<new-path-host-a>": "host-a.internal", "<new-path-host-b>": "host-b.internal",
-             "<internal-site-key>": "site-1", "<excluded-site-key>": "site-2", "<flag-key>": "orders-flag"}
+             "<internal-site-key>": "site-1", "<excluded-site-key>": "site-2", "<flag-key>": "orders-flag",
+             "<downstream-api>": "ledger", "<our-caller-name>": "orders-api", "<downstream-app-name>": "ledger-api"}
 
     def fill_placeholders(self, config):
         config["flag"]["project"] = "orders"
@@ -762,6 +763,99 @@ class ValidateConfigTests(Base):
             with self.subTest(path):
                 self.config = rm_common.read_json(EXAMPLE)
                 self.assertIn(path, self.paths("--allow-placeholders", mutate=mutate))
+
+    def with_old_path(self, config):
+        gate = config["gates"][0]
+        gate["old_path"] = {"source": dict(gate["source"], query=gate["source"]["query"].replace("IS TRUE", "IS FALSE")),
+                            "n_source": dict(gate["n_source"], query=gate["n_source"]["query"].replace("IS TRUE", "IS FALSE"))}
+
+    def test_old_path_on_an_errors_gate_validates(self):
+        self.assertEqual(self.paths("--allow-placeholders", mutate=self.with_old_path), [])
+
+    def test_old_path_problems(self):
+        def mutate_with(change):
+            def mutate(config):
+                self.with_old_path(config)
+                change(config["gates"][0]["old_path"], config)
+            return mutate
+        cases = {
+            "gates[0].old_path.source.kind": lambda o, c: o["source"].update(kind="aggregate"),
+            "gates[0].old_path.source.query.facet": lambda o, c: o["source"].update(
+                query="SELECT count(*) AS value FROM Transaction {exclusions} SINCE {since} UNTIL {until}"),
+            "gates[0].old_path.source.query.exclusions": lambda o, c: (
+                c.update(exclusions=[{"where": "a = 1", "reason": "r", "evidence": "e"}]),
+                o["source"].update(query=o["source"]["query"].replace("{exclusions} ", ""))),
+            "gates[0].old_path.source": lambda o, c: o.pop("source"),
+            "gates[0].old_path.n_source": lambda o, c: o.pop("n_source"),
+            "gates[0].old_path.n_source.kind": lambda o, c: o["n_source"].update(kind="stream"),
+            "gates[0].old_path.source.query.limit": lambda o, c: o["source"].update(
+                kind="raw", value_field="v", query="SELECT v, siteId FROM Transaction SINCE {since} UNTIL {until}"),
+        }
+        for path, change in cases.items():
+            with self.subTest(path):
+                self.config = rm_common.read_json(EXAMPLE)
+                self.assertIn(path, self.paths("--allow-placeholders", mutate=mutate_with(change)))
+
+    def test_old_path_must_be_an_object(self):
+        def mutate(config):
+            config["gates"][0]["old_path"] = "yes"
+        self.assertIn("gates[0].old_path", self.paths("--allow-placeholders", mutate=mutate))
+
+    def test_old_path_on_a_latency_gate_is_reported(self):
+        def mutate(config):
+            self.with_old_path(config)
+            config["gates"][2]["old_path"] = config["gates"][0]["old_path"]
+        self.assertIn("gates[2].old_path", self.paths("--allow-placeholders", mutate=mutate))
+
+    DOWNSTREAM = {"name": "ledger", "self": ["orders-api"], "min_n": 50, "source": {
+        "kind": "facet",
+        "query": "SELECT filter(count(*), WHERE error IS TRUE) AS value, count(*) AS n FROM Span "
+                 "WHERE appName = 'ledger' FACET caller LIMIT 50 SINCE {since} UNTIL {until}"}}
+
+    def with_downstream(self, config):
+        config["gates"][0]["downstream"] = [json.loads(json.dumps(self.DOWNSTREAM))]
+
+    def test_downstream_on_an_errors_gate_validates(self):
+        self.assertEqual(self.paths("--allow-placeholders", mutate=self.with_downstream), [])
+
+    def test_downstream_problems(self):
+        def first(config):
+            return config["gates"][0]["downstream"][0]
+        cases = {
+            "gates[0].downstream": lambda c: c["gates"][0].update(downstream=[]),
+            "gates[0].downstream[0]": lambda c: c["gates"][0].update(downstream=["x"]),
+            "gates[0].downstream[0].name": lambda c: first(c).pop("name"),
+            "gates[0].downstream[1].name": lambda c: c["gates"][0]["downstream"].append(dict(first(c))),
+            "gates[0].downstream[0].self": lambda c: first(c).update({"self": []}),
+            "gates[0].downstream[0].min_n": lambda c: first(c).pop("min_n"),
+            "gates[0].downstream[0].source": lambda c: first(c).pop("source"),
+            "gates[0].downstream[0].source.kind": lambda c: first(c)["source"].update(kind="aggregate"),
+            "gates[0].downstream[0].source.query.facet": lambda c: first(c)["source"].update(
+                query="SELECT count(*) AS value, count(*) AS n FROM Span SINCE {since} UNTIL {until}"),
+            "gates[0].downstream[0].source.query.alias": lambda c: first(c)["source"].update(
+                query="SELECT count(*) AS value FROM Span FACET caller SINCE {since} UNTIL {until}"),
+        }
+        for path, change in cases.items():
+            with self.subTest(path):
+                def mutate(config, change=change):
+                    self.with_downstream(config)
+                    change(config)
+                self.config = rm_common.read_json(EXAMPLE)
+                self.assertIn(path, self.paths("--allow-placeholders", mutate=mutate))
+
+    def test_downstream_min_n_must_be_positive(self):
+        for value in (0, -1, "5"):
+            with self.subTest(value):
+                def mutate(config, value=value):
+                    self.with_downstream(config)
+                    config["gates"][0]["downstream"][0]["min_n"] = value
+                self.config = rm_common.read_json(EXAMPLE)
+                self.assertIn("gates[0].downstream[0].min_n", self.paths("--allow-placeholders", mutate=mutate))
+
+    def test_downstream_on_a_latency_gate_is_reported(self):
+        def mutate(config):
+            config["gates"][2]["downstream"] = [json.loads(json.dumps(self.DOWNSTREAM))]
+        self.assertIn("gates[2].downstream", self.paths("--allow-placeholders", mutate=mutate))
 
     def test_malformed_gate_numbers_and_source_flags_are_reported(self):
         cases = {

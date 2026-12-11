@@ -40,6 +40,25 @@ parts and writes what it decided into the check report.
      Likewise, once `hard` is established, an exclusion-count query that is
      unavailable or rejected does not undo it; that exclusion is listed with
      a null count and its own error.
+   - **Wider-outage check:** a per-window `hard` becomes a trip, with an
+     `outage` note in the result, when the same errors show up beyond the
+     new path. A trip still blocks the step and notifies the user; only the
+     automatic flag-off is held back. Either signal is enough:
+     - `old_path`: the same error query on traffic not on the new path
+       (`source`, a facet on the site with `{exclusions}`) and its row count
+       (`n_source`). An outage when its errors sit at `hard.min_sites` or
+       more sites and its rate is at least half the new path's rate.
+     - `downstream`: one entry per downstream API the new path calls, each
+       with `name`, `self` (the caller facet values that are this service),
+       `min_n`, and a `source` faceted on the caller with `AS value` (errors)
+       and `AS n` (calls). An outage when the other callers made at least
+       `min_n` calls with some errors, and their error rate is at least half
+       of this service's rate on that API.
+     A query that fails, a capped facet, an unknown flag-path total, or
+     missing rows on either side leaves `hard` as it is. Pooled runs and
+     windows that are not `hard` run neither query. `old_path` loses power
+     as the step nears 100%, because little traffic is left on the old
+     path; `downstream` keeps working there.
 2. **Wrong-host backstop** (`role: wrong_host`). A host whose 503s or
    network errors are above half its calls, with n ≥ `min_n`, gives
    `hard`. A wrong host fails everything. With no failing host in view, an

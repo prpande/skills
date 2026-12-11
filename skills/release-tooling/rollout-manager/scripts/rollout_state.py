@@ -559,6 +559,63 @@ def _check_source(path, src, out, *, needs_n=False, sites_allowed=False):
                 out.add(f"{path}.query.alias", f"must alias a column AS {alias}")
 
 
+def _check_old_path(path, gate, config, out):
+    old_path = out.mapping(gate, "old_path", f"{path}.old_path", required=False)
+    if old_path is None:
+        return
+    source = out.mapping(old_path, "source", f"{path}.old_path.source")
+    if source is not None:
+        _check_source(f"{path}.old_path.source", source, out)
+        query = source.get("query")
+        if source.get("kind") in SOURCE_KINDS and source["kind"] != "facet":
+            out.add(f"{path}.old_path.source.kind", "an old_path source must be a facet source so sites can be counted")
+        if _is_text(query) and not re.search(r"\bFACET\b", query, re.I):
+            out.add(f"{path}.old_path.source.query.facet", "an old_path source query needs a FACET clause on the site")
+        if config.get("exclusions") and "{exclusions}" not in str(query):
+            out.add(f"{path}.old_path.source.query.exclusions",
+                    "exclusions are configured but the query has no {exclusions}")
+    n_source = out.mapping(old_path, "n_source", f"{path}.old_path.n_source")
+    if n_source is not None:
+        _check_source(f"{path}.old_path.n_source", n_source, out)
+
+
+def _check_downstream(path, gate, out):
+    if "downstream" not in gate:
+        return
+    entries = gate["downstream"]
+    if not isinstance(entries, list) or not entries:
+        out.add(f"{path}.downstream", "must be a non-empty list")
+        return
+    names = set()
+    for j, entry in enumerate(entries):
+        where = f"{path}.downstream[{j}]"
+        if not isinstance(entry, dict):
+            out.add(where, "must be an object")
+            continue
+        name = entry.get("name")
+        if not _is_text(name):
+            out.add(f"{where}.name", "needs a non-empty string")
+        elif name in names:
+            out.add(f"{where}.name", f"duplicates another downstream name {name!r}")
+        else:
+            names.add(name)
+        own = entry.get("self")
+        if not isinstance(own, list) or not own or not all(_is_text(v) for v in own):
+            out.add(f"{where}.self", "must be a non-empty list of non-empty strings")
+        if "min_n" not in entry:
+            out.add(f"{where}.min_n", "is required")
+        else:
+            out.number(entry, "min_n", f"{where}.min_n", above=0)
+        source = out.mapping(entry, "source", f"{where}.source")
+        if source is None:
+            continue
+        _check_source(f"{where}.source", source, out, needs_n=True)
+        if source.get("kind") in SOURCE_KINDS and source["kind"] != "facet":
+            out.add(f"{where}.source.kind", "a downstream source needs a facet source on the caller")
+        if _is_text(source.get("query")) and not re.search(r"\bFACET\b", source["query"], re.I):
+            out.add(f"{where}.source.query.facet", "a downstream query needs a FACET clause on the caller")
+
+
 def _check_gate(i, gate, config, accounts, out):
     path = f"gates[{i}]"
     if not isinstance(gate, dict):
@@ -607,12 +664,18 @@ def _check_gate(i, gate, config, accounts, out):
             out.add(f"{path}.source.kind", kind_message)
         if source is not None and _is_text(source.get("query")) and not re.search(r"\bFACET\b", source["query"], re.I):
             out.add(f"{path}.source.query.facet", facet_message)
+    if "old_path" in gate and role != "errors":
+        out.add(f"{path}.old_path", "only an errors gate takes old_path")
+    if "downstream" in gate and role != "errors":
+        out.add(f"{path}.downstream", "only an errors gate takes downstream")
     if role == "errors":
         n_source = out.mapping(gate, "n_source", f"{path}.n_source")
         if n_source is not None:
             _check_source(f"{path}.n_source", n_source, out)
         if config.get("exclusions") and source and "{exclusions}" not in str(source.get("query")):
             out.add(f"{path}.source.query.exclusions", "exclusions are configured but the query has no {exclusions}")
+        _check_old_path(path, gate, config, out)
+        _check_downstream(path, gate, out)
     other = {"max_ratio_vs_baseline": "baseline", "max_ratio_vs_control": "control"}.get(rule)
     if other:
         side = out.mapping(gate, other, f"{path}.{other}")
@@ -673,8 +736,7 @@ def _check_raw_limits(gates, out):
     for i, gate in enumerate(gates):
         if not isinstance(gate, dict):
             continue
-        for key in nr_gate.SOURCE_KEYS:
-            src = gate.get(key)
+        for key, src in nr_gate.gate_sources(gate):
             if isinstance(src, dict) and src.get("kind") == "raw" and _is_text(src.get("query")):
                 try:
                     nr_gate.require_limit_max(src["query"])
