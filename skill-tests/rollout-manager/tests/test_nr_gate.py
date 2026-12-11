@@ -673,6 +673,13 @@ class HardTests(unittest.TestCase):
         self.assertIn("; downstream ledger: other callers at 0.300% of 20000 calls vs ours 0.100%, "
                       "looks like a wider outage", result["detail"])
 
+    def test_downstream_failures_too_few_to_explain_the_flag_errors_stay_hard(self):
+        callers = {"us": (1, 10000), "billing": (1, 10000)}
+        result, _ = evaluate(self.down_gate(), self.down_rows(callers, flag_sites={"s1": 5000, "s2": 5000}))
+        self.assertTrue(result["hard"])
+        self.assertEqual(nr_gate.verdict([result]), "hard")
+        self.assertFalse(result["outage"]["downstream"][0]["downgraded"])
+
     def test_downstream_other_callers_below_half_our_rate_stays_hard(self):
         callers = {"us": (10, 1000), "billing": (1, 10000)}
         result, _ = evaluate(self.down_gate(), self.down_rows(callers))

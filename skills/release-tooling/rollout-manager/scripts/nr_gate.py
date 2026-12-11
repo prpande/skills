@@ -230,7 +230,7 @@ def _old_path_note(outage):
     return "; old path checked: not a wider outage"
 
 
-def _downstream_outage(gate, entry, since, until, query_fn):
+def _downstream_outage(gate, entry, since, until, query_fn, flag_count):
     name = entry["name"]
     try:
         result = run_source(entry["source"], since, until, query_fn=query_fn)
@@ -248,8 +248,8 @@ def _downstream_outage(gate, entry, since, until, query_fn):
     other_errors, other_n = sum(r.get("value") or 0 for r in others), sum(r.get("n") or 0 for r in others)
     our_rate = our_errors / our_n * 100 if our_n else 0.0
     other_rate = other_errors / other_n * 100 if other_n else 0.0
-    wider = (our_n > 0 and our_errors > 0 and other_n >= entry["min_n"] and other_errors > 0
-             and other_rate >= OUTAGE_RATE_FACTOR * our_rate)
+    wider = (our_n > 0 and our_errors >= OUTAGE_RATE_FACTOR * flag_count and our_errors > 0
+             and other_n >= entry["min_n"] and other_errors > 0 and other_rate >= OUTAGE_RATE_FACTOR * our_rate)
     return {"name": name, "our_errors": our_errors, "our_n": our_n, "our_rate_pct": round(our_rate, 6),
             "other_errors": other_errors, "other_n": other_n, "other_rate_pct": round(other_rate, 6),
             "downgraded": wider}
@@ -304,7 +304,7 @@ def errors_check(gate, since, until, *, config, query_fn, pooled=False):
             outage = _old_path_outage(gate, since, until, query_fn, clause, count, total, hard_cfg["min_sites"],
                                       counted["capped"])
             notes += _old_path_note(outage)
-        entries = [_downstream_outage(gate, entry, since, until, query_fn) for entry in gate.get("downstream", [])]
+        entries = [_downstream_outage(gate, entry, since, until, query_fn, count) for entry in gate.get("downstream", [])]
         if entries:
             outage["downstream"] = entries
             outage["downgraded"] = outage["downgraded"] or any(e["downgraded"] for e in entries)

@@ -52,8 +52,10 @@ parts and writes what it decided into the check report.
        with `name`, `self` (the caller facet values that are this service),
        `min_n`, and a `source` faceted on the caller with `AS value` (errors)
        and `AS n` (calls). An outage when the other callers made at least
-       `min_n` calls with some errors, and their error rate is at least half
-       of this service's rate on that API.
+       `min_n` calls with some errors, their error rate is at least half of
+       this service's rate on that API, and this service's failed calls to
+       the API number at least half the counted flag-path errors, so the API
+       can explain them.
      A query that fails, a capped facet, an unknown flag-path total, or
      missing rows on either side leaves `hard` as it is. Pooled runs and
      windows that are not `hard` run neither query. `old_path` loses power
