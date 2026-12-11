@@ -404,6 +404,33 @@ class HardTests(unittest.TestCase):
                                   pooled=True, now_ms=T + H)
         self.assertEqual(result["result"], "pass")
 
+    def test_pooled_errors_span_before_retention_is_short_not_empty_or_clean(self):
+        nr = fakes.FakeNr(self.rows({}))
+        result = nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn_from(nr),
+                                  pooled=True, now_ms=T + 9 * rm_common.DAY)
+        self.assertEqual(result["result"], "short")
+        self.assertIn("pooled span starts before newrelic retention (8 days)", result["detail"])
+        self.assertEqual(nr.calls, [])
+        self.assertEqual(nr_gate.verdict([result]), "short")
+
+    def test_pooled_wrong_host_span_before_retention_is_short(self):
+        gate = {"name": "host", "role": "wrong_host", "min_n": 0, "account": "main",
+                "source": {"kind": "facet", "query": "SELECT filter(count(*), WHERE bad) AS value, count(*) AS n "
+                                                     "FROM T FACET host LIMIT MAX SINCE {since} UNTIL {until}"}}
+        nr = fakes.FakeNr(lambda q, s, u: [])
+        result = nr_gate.evaluate(gate, T, T + H, step_pct=10, config=config(), query_fn=query_fn_from(nr),
+                                  pooled=True, now_ms=T + 9 * rm_common.DAY)
+        self.assertEqual(result["result"], "short")
+        self.assertEqual(nr.calls, [])
+        self.assertEqual(nr_gate.verdict([result]), "short")
+
+    def test_non_pooled_errors_with_old_since_still_queries(self):
+        nr = fakes.FakeNr(self.rows({}))
+        result = nr_gate.evaluate(self.gate(), T, T + H, step_pct=10, config=config(), query_fn=query_fn_from(nr),
+                                  now_ms=T + 9 * rm_common.DAY)
+        self.assertEqual(result["result"], "pass")
+        self.assertTrue(nr.calls)
+
     def exclusion_cfg(self):
         return config(exclusions=[{"where": "a = 1", "reason": "r", "evidence": "e"}])
 

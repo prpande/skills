@@ -751,6 +751,18 @@ class ValidateConfigTests(Base):
                 self.config = rm_common.read_json(EXAMPLE)
                 self.assertIn(path, self.paths("--allow-placeholders", mutate=mutate))
 
+    def test_wrong_host_gate_needs_a_facet_source_with_a_facet_clause(self):
+        index = next(i for i, g in enumerate(rm_common.read_json(EXAMPLE)["gates"]) if g["role"] == "wrong_host")
+        cases = {
+            f"gates[{index}].source.kind": lambda c: c["gates"][index]["source"].update(kind="raw"),
+            f"gates[{index}].source.query.facet": lambda c: c["gates"][index]["source"].update(
+                query="SELECT count(*) AS value, count(*) AS n FROM Span SINCE {since} UNTIL {until}"),
+        }
+        for path, mutate in cases.items():
+            with self.subTest(path):
+                self.config = rm_common.read_json(EXAMPLE)
+                self.assertIn(path, self.paths("--allow-placeholders", mutate=mutate))
+
     def test_malformed_gate_numbers_and_source_flags_are_reported(self):
         cases = {
             "gates[0].per": [0, -1, "2", True],

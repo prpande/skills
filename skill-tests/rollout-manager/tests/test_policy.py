@@ -176,6 +176,35 @@ class PolicyTests(unittest.TestCase):
         detail = {c["name"]: c["detail"] for c in decision["conditions"]}["last_check_clean"]
         self.assertIn("empty", detail)
 
+    def add_partial_check(self, verdict):
+        def change(state):
+            end = state["last_end"]
+            state["checks"].append({"start": end, "end": end + H, "verdict": verdict, "session_verdict": None,
+                                    "reason": None, "report": "partial.md"})
+            state["last_end"] = end + H
+        return change
+
+    def test_newer_partial_empty_check_blocks_despite_an_older_clean_full_check(self):
+        decision = policy.decide(self.make(state_change=self.add_partial_check("empty")), now_ms=NOW,
+                                 live_version=7)
+        self.assertFalse(decision["allowed"])
+        self.assertIn("last_check_clean", self.failing(decision))
+        detail = {c["name"]: c["detail"] for c in decision["conditions"]}["last_check_clean"]
+        self.assertIn("latest check", detail)
+        self.assertIn("empty", detail)
+
+    def test_pooled_check_older_than_a_newer_partial_check_does_not_count(self):
+        def change(state):
+            self.all_short(self.pooled_record())(state)
+            self.add_partial_check("short")(state)
+        decision = policy.decide(self.make(state_change=change), now_ms=NOW, live_version=7)
+        self.assertEqual(self.failing(decision), ["pooled_evidence"])
+
+    def test_newer_partial_clean_check_does_not_block(self):
+        decision = policy.decide(self.make(state_change=self.add_partial_check("clean")), now_ms=NOW,
+                                 live_version=7)
+        self.assertTrue(decision["allowed"], decision)
+
     def test_an_earlier_empty_window_needs_pooled_evidence_like_a_short_one(self):
         def change(state):
             min(state["checks"], key=lambda c: c["end"])["verdict"] = "empty"

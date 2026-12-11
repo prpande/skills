@@ -108,10 +108,14 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
      says it is, run
      `rollout_state.py resolve-trip --folder <f> --id <trip id> --resolution "<the user's words>"`
      before the step, which then runs with `how go`.
-   - **`last_check_clean` fails because the newest full check is `empty`:**
+   - **`last_check_clean` fails because the newest full check, or a newer
+     shorter one, is `empty`:**
      report "no flag-path traffic since <end of the last window with
-     flag-path rows>", with the kind (`ingest` or `dark`), and ask the user
-     for the go once, as above. Never step on it alone.
+     flag-path rows>", with the kind (`ingest` or `dark`). Never step on it
+     alone. Ask the user for the go once, as above, only when every other
+     failing condition is one of the four in the bullet above and neither
+     that bullet's `thin` rule nor an exit 66 in section 3 this tick applies; otherwise
+     print the failing conditions in the tick line and wait.
    - **Calibration is the gap:** if `calibrated` fails and a full check
      after approval exists, ask the user to accept calibration once. Show
      the numbers, and any threshold you propose to change. Changes go into

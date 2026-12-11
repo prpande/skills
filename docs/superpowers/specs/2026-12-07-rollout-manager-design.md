@@ -458,13 +458,14 @@ prints each condition and its value:
 7. Every window since the flip time is checked (no uncovered window);
    for an adopted rung, since plan approval, as nothing watched it before,
    the last check covering at least one full cadence interval is `clean`
-   or `short` (an `empty` one blocks), and that check ended within the last
-   two cadence intervals.
+   or `short` (an `empty` one blocks), as is the newest check since the flip
+   of any length, and that full check ended within the last two cadence
+   intervals.
 8. Now is inside `step_window_utc` on a `step_days` day.
 9. When any check since the flip is `short` or `empty`, a pooled check (`nr_gate.py
    --pooled` over the whole step, recorded with `rollout_state.py
    record-pooled`) that starts at the flip (or at or before plan approval,
-   for an adopted rung) and ends at or after the last full check is
+   for an adopted rung) and ends at or after the newest check is
    `clean`. A pooled `trip` or `hard` opens a trip; it never runs a
    flag-off under the grant.
 

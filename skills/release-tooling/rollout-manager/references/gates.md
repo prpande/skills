@@ -46,7 +46,8 @@ parts and writes what it decided into the check report.
    empty result or a facet at its `LIMIT` is `thin`, because a bad host
    may sit past the limit. In a window where every errors gate counts 0
    flag-path rows, an empty wrong-host result is expected and the window
-   stays `empty`. Rows without `value` and `n` exit 64.
+   stays `empty`. Rows without `value` and `n` exit 64. The source must be
+   a `facet` source with a FACET clause on the host, so each row is one host.
    - **List only hosts the new path calls and the old path does not.** The
      query counts the service's Span traffic to those hosts: custom
      transaction attributes such as the flag-path marker are not on Span
@@ -206,8 +207,9 @@ flag-off under the grant; only a window's own check does.
   `hard.min_rows_for_rate`. The site-count prong is not judged.
 - `max_count` gates pass with "counts are judged per window".
 - Other rules run as in a window.
-- A `max_ratio_vs_baseline` gate whose baseline window starts before
-  `newrelic.retention_days` is `short`.
+- Any gate whose span starts before `newrelic.retention_days` is `short`,
+  so a step that runs past retention waits for the user's go. For a
+  `max_ratio_vs_baseline` gate the span includes its baseline window.
 - The output carries `pooled: true`.
 
 `record-pooled` refuses a start outside the range from the current flip to

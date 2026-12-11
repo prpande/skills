@@ -271,8 +271,24 @@ def _share_threshold(rule, factor, expected, n):
     return max(factor * expected, expected + margin, 1 / n)
 
 
+def _beyond_retention(gate, since, config, now_ms):
+    retention_days = config["newrelic"].get("retention_days", 8)
+    retention_start = (time.time() * 1000 if now_ms is None else now_ms) - retention_days * rm_common.DAY
+    if gate.get("rule") == "max_ratio_vs_baseline":
+        offset = int(gate["baseline"].get("offset_hours", 168) * rm_common.HOUR)
+        if since - offset < retention_start:
+            return _result(gate, "short", detail=f"baseline window starts before newrelic retention ({retention_days} days)")
+    if since < retention_start:
+        return _result(gate, "short", detail=f"pooled span starts before newrelic retention ({retention_days} days)")
+    return None
+
+
 def evaluate(gate, since, until, *, step_pct, config, query_fn, pooled=False, now_ms=None):
     role = gate.get("role")
+    if pooled:
+        out_of_retention = _beyond_retention(gate, since, config, now_ms)
+        if out_of_retention:
+            return out_of_retention
     if role == "errors":
         return errors_check(gate, since, until, config=config, query_fn=query_fn, pooled=pooled)
     if role == "wrong_host":
@@ -286,13 +302,6 @@ def evaluate(gate, since, until, *, step_pct, config, query_fn, pooled=False, no
         raise rm_common.UsageError(f"gate {gate.get('name')}: rule {rule} needs a threshold")
     if pooled and rule == "max_count":
         return _result(gate, "pass", threshold=threshold, detail="counts are judged per window, not pooled")
-    if pooled and rule == "max_ratio_vs_baseline":
-        offset = int(gate["baseline"].get("offset_hours", 168) * rm_common.HOUR)
-        retention_start = (time.time() * 1000 if now_ms is None else now_ms) \
-            - config["newrelic"].get("retention_days", 8) * rm_common.DAY
-        if since - offset < retention_start:
-            return _result(gate, "short", detail="baseline window starts before newrelic retention "
-                                                 f"({config['newrelic'].get('retention_days', 8)} days)")
     flag = run_source(gate["source"], since, until, query_fn=query_fn)
     if min_n > 0 and flag["n"] is None and flag["rows"]:
         raise rm_common.UsageError(f"gate {gate.get('name')}: min_n is set but the source returns no n (AS n)")

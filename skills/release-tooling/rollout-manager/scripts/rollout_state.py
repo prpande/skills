@@ -595,11 +595,19 @@ def _check_gate(i, gate, config, accounts, out):
         _check_source(f"{path}.source", source, out, needs_n=needs_n)
         if "sites_field" in source and source.get("kind") != "raw":
             out.add(f"{path}.source.sites_field", "is only read from a raw source")
-    if role == "errors":
+    facet_rules = {
+        "errors": ("an errors gate needs a facet source so sites can be counted",
+                   "an errors gate query needs a FACET clause on the site"),
+        "wrong_host": ("a wrong_host gate needs a facet source so each host is judged alone",
+                       "a wrong_host gate query needs a FACET clause on the host"),
+    }
+    if role in facet_rules:
+        kind_message, facet_message = facet_rules[role]
         if source is not None and source.get("kind") in SOURCE_KINDS and source["kind"] != "facet":
-            out.add(f"{path}.source.kind", "an errors gate needs a facet source so sites can be counted")
+            out.add(f"{path}.source.kind", kind_message)
         if source is not None and _is_text(source.get("query")) and not re.search(r"\bFACET\b", source["query"], re.I):
-            out.add(f"{path}.source.query.facet", "an errors gate query needs a FACET clause on the site")
+            out.add(f"{path}.source.query.facet", facet_message)
+    if role == "errors":
         n_source = out.mapping(gate, "n_source", f"{path}.n_source")
         if n_source is not None:
             _check_source(f"{path}.n_source", n_source, out)
