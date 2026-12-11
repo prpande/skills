@@ -314,6 +314,12 @@ class RecordCheckTests(Base):
         self.assertEqual(self.run_cmd("record-check", *args, now=T + H)[0], 0)
         self.assertEqual(self.state()["checks"][0]["verdict"], "empty")
 
+    def test_thin_window_is_never_overridden_to_empty(self):
+        args = ["--start", str(T), "--end", str(T + H), "--report", "r.md", "--verdict", "thin",
+                "--session-verdict", "empty", "--reason", "no rows"]
+        self.assertEqual(self.run_cmd("record-check", *args, now=T + H)[0], 1)
+        self.assertEqual(self.state()["checks"], [])
+
     def pooled(self, start, end, verdict="clean", now=None):
         return self.run_cmd("record-pooled", "--start", str(start), "--end", str(end), "--verdict", verdict,
                             "--report", "pooled.md", now=now or end)
@@ -744,6 +750,40 @@ class ValidateConfigTests(Base):
             with self.subTest(path):
                 self.config = rm_common.read_json(EXAMPLE)
                 self.assertIn(path, self.paths("--allow-placeholders", mutate=mutate))
+
+    def test_malformed_gate_numbers_and_source_flags_are_reported(self):
+        cases = {
+            "gates[0].per": [0, -1, "2", True],
+            "gates[3].threshold_factor": [-0.5, "0.7", True],
+            "gates[0].source.ranking": ["false", 1, None],
+        }
+        for path, values in cases.items():
+            for value in values:
+                with self.subTest(path=path, value=value):
+                    def mutate(config, path=path, value=value):
+                        index = int(path[len("gates["):path.index("]")])
+                        node = config["gates"][index]
+                        keys = path.split(".")[1:]
+                        for key in keys[:-1]:
+                            node = node[key]
+                        node[keys[-1]] = value
+                    self.config = rm_common.read_json(EXAMPLE)
+                    self.assertIn(path, self.paths("--allow-placeholders", mutate=mutate))
+        for good in (True, False):
+            self.config = rm_common.read_json(EXAMPLE)
+            self.config["gates"][0]["source"]["ranking"] = good
+            self.config["gates"][0]["per"] = 2
+            self.assertEqual(self.paths("--allow-placeholders"), [])
+
+    def test_attribute_fields_must_map_to_non_empty_strings(self):
+        for value in (["platform"], "", "  ", 3, None):
+            with self.subTest(value=value):
+                self.config = rm_common.read_json(EXAMPLE)
+                self.config["contexts"]["sample"]["attribute_fields"] = {"platform": value}
+                self.assertIn("contexts.sample.attribute_fields.platform", self.paths("--allow-placeholders"))
+        self.config = rm_common.read_json(EXAMPLE)
+        self.config["contexts"]["sample"]["attribute_fields"] = {"platform": "platform"}
+        self.assertEqual(self.paths("--allow-placeholders"), [])
 
     def test_sites_field_is_only_read_from_a_raw_source(self):
         def mutate(config):

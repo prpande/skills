@@ -100,6 +100,9 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
      `pooled_evidence` fail:** ask the user for the go, once, with the
      evidence and the case against. For `pooled_evidence`, give the pooled
      rows and errors per gate, and name the gates still below `min_n`.
+     When the newest pooled check is `thin` (a capped query or New Relic
+     unavailable), do not ask: report it and wait for a pooled check that
+     is not `thin`.
      Check `decisions.md` for an open question on this step first; don't ask
      twice. For an open trip, ask whether it is closed as well. If the user
      says it is, run

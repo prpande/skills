@@ -245,6 +245,8 @@ def cmd_record_check(paths, state, args, now, env):
         raise Refused(f"a {args.verdict} result is never clean")
     if args.verdict in ("thin", "empty") and args.session_verdict == "short":
         raise Refused(f"a {args.verdict} result is never short")
+    if args.verdict == "thin" and args.session_verdict == "empty":
+        raise Refused("a thin result is never empty")
     check = {"start": args.start, "end": args.end, "verdict": args.verdict,
              "session_verdict": args.session_verdict, "reason": args.reason, "report": args.report}
     state["checks"].append(check)
@@ -536,6 +538,8 @@ def _check_source(path, src, out, *, needs_n=False, sites_allowed=False):
     kind = src.get("kind")
     if kind not in SOURCE_KINDS:
         out.add(f"{path}.kind", f"must be one of {SOURCE_KINDS}, got {kind!r}")
+    if "ranking" in src and not isinstance(src["ranking"], bool):
+        out.add(f"{path}.ranking", "must be true or false")
     query = src.get("query")
     _check_query(f"{path}.query", query, out, sites_allowed=sites_allowed and kind == "raw")
     if kind == "raw":
@@ -575,6 +579,8 @@ def _check_gate(i, gate, config, accounts, out):
         rule = None
     out.number(gate, "threshold", f"{path}.threshold", minimum=0,
                maximum=1 if rule in nr_gate.SHARE_RULES else None)
+    out.number(gate, "per", f"{path}.per", above=0)
+    out.number(gate, "threshold_factor", f"{path}.threshold_factor", minimum=0)
     if judged and "threshold" not in gate:
         if rule not in nr_gate.SHARE_RULES:
             out.add(f"{path}.threshold", "is required")
@@ -638,7 +644,10 @@ def _check_contexts(config, accounts, out):
         sample_account = sample.get("account")
         if not isinstance(sample_account, str) or sample_account not in accounts:
             out.add("contexts.sample.account", f"{sample.get('account')!r} is not a key of newrelic.accounts")
-        out.mapping(sample, "attribute_fields", "contexts.sample.attribute_fields", required=False)
+        fields = out.mapping(sample, "attribute_fields", "contexts.sample.attribute_fields", required=False)
+        for attribute, field in (fields or {}).items():
+            if not _is_text(field):
+                out.add(f"contexts.sample.attribute_fields.{attribute}", "needs a non-empty string")
 
 
 def _placeholder_paths(node, path=""):

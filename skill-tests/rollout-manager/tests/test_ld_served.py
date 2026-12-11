@@ -313,6 +313,84 @@ class MainTests(unittest.TestCase):
         self.assertFalse(out["complete"])
         self.assertEqual(out["strays_on_new_path"], ["s-0"])
 
+    def interrupted_after_one_sampled_context(self, pct, sampled_value):
+        flag = fakes.flag_json(fallthrough_pct=pct, rules=[fakes.rule("r-and", variation=1)])
+
+        def evaluate(context):
+            key = context["key"]
+            if key == "i-1":
+                return True, "TARGET_MATCH", ""
+            return (sampled_value if key == "s-0" else False), "TARGET_MATCH" if key == "x-1" else "FALLTHROUGH", ""
+
+        ld = fakes.FakeLd(flag, evaluator=evaluate)
+        ld.rate_limited_evaluations = set(range(4, 100))
+        cfg = self.config(20)
+        cfg["contexts"]["min_call_interval_seconds"] = 0
+        return self.run_main(cfg, ld)
+
+    def test_partial_run_at_full_rollout_with_a_context_on_the_old_path_exits_1(self):
+        code, out = self.interrupted_after_one_sampled_context(100, False)
+        self.assertEqual(code, 1)
+        self.assertFalse(out["complete"])
+        self.assertEqual(out["sample"]["considered"], 1)
+        self.assertEqual(out["sample"]["hits"], 0)
+
+    def test_partial_run_at_zero_with_a_context_on_the_new_path_exits_1(self):
+        code, out = self.interrupted_after_one_sampled_context(0, True)
+        self.assertEqual(code, 1)
+        self.assertFalse(out["complete"])
+        self.assertEqual(out["sample"]["hits"], 1)
+        self.assertEqual(out["strays_on_new_path"], [])
+
+    def test_partial_run_matching_the_endpoint_still_exits_66(self):
+        code, out = self.interrupted_after_one_sampled_context(100, True)
+        self.assertEqual(code, 66)
+        code, out = self.interrupted_after_one_sampled_context(0, False)
+        self.assertEqual(code, 66)
+
+    def timed_nrql_run(self, ld, timeouts, raise_timeout):
+        routed = fakes.routed(ld=ld)
+
+        def run(argv, **kwargs):
+            if argv[1] == "nrql":
+                timeouts.append(kwargs["timeout"])
+                if raise_timeout:
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return routed(argv, **kwargs)
+        return run
+
+    def test_sample_query_is_bounded_by_the_remaining_time(self):
+        cfg = self.nrql_config()
+        cfg["contexts"]["internal"] = [{"key": "i-1", "attributes": {"platform": "iOS"}}]
+        cfg["contexts"]["excluded"] = [{"key": "x-1", "attributes": {"platform": "iOS"}}]
+        cfg["contexts"]["min_call_interval_seconds"] = 10
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+        timeouts = []
+        code, out = self.run_main(cfg, ld, extra=("--max-seconds", "50"), sleeps=[],
+                                  run=self.timed_nrql_run(ld, timeouts, True))
+        self.assertEqual(timeouts, [40])
+        self.assertEqual(code, 66)
+        self.assertFalse(out["complete"])
+        self.assertIn("time limit", out["incomplete_reason"])
+        self.assertEqual(len(out["internal"]), 1)
+        self.assertEqual(len(out["excluded"]), 1)
+
+    def test_initial_flag_read_is_bounded_by_the_time_limit(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+        timeouts = []
+        routed = fakes.routed(ld=ld)
+
+        def run(argv, **kwargs):
+            if argv[1] != "contexts":
+                timeouts.append(kwargs["timeout"])
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            return routed(argv, **kwargs)
+
+        code, out = self.run_main(self.config(2), ld, extra=("--max-seconds", "7"), run=run)
+        self.assertEqual(timeouts, [7])
+        self.assertEqual(code, 66)
+        self.assertIsNone(out)
+
     def test_cli_failure_partway_keeps_the_partial_result(self):
         ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
         ld.rate_limited_evaluations = {3}

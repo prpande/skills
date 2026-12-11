@@ -216,11 +216,24 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms, sle
         print("--max-seconds must be above 0", file=sys.stderr)
         return 64
     deadline = Deadline(args.max_seconds, clock)
+
+    def bounded_run(call_argv, **kwargs):
+        deadline.allow_wait(0)
+        given, remaining = kwargs.get("timeout"), deadline.remaining()
+        capped = given is None or remaining < given
+        kwargs["timeout"] = remaining if capped else given
+        try:
+            return run(call_argv, **kwargs)
+        except subprocess.TimeoutExpired:
+            if capped:
+                raise deadline.out_of_time() from None
+            raise
+
     try:
         config = rm_common.load_doc(args.config, "config")
         flag_cfg = config["flag"]
         ldcli = rm_common.find_cli("ldcli", **({"which": which} if which else {}))
-        norm = ld_state.normalise(ld_state.get_flag(config, run=run, ldcli=ldcli), flag_cfg["environment"])
+        norm = ld_state.normalise(ld_state.get_flag(config, run=bounded_run, ldcli=ldcli), flag_cfg["environment"])
         pct = ld_state.pct_of(ld_state.moving_weights(norm, flag_cfg["moving_part"], flag_cfg["new_path_variation"]))
         needed = clause_attributes(norm) | segment_attributes(norm, config)
         new_value = flag_cfg["new_path_variation"]
@@ -248,13 +261,16 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms, sle
         try:
             check(config["contexts"].get("internal", []), True, internal)
             check(config["contexts"].get("excluded", []), False, excluded)
-            for entry in sample_entries(config, run=run, which=which, now_ms=now(), size=args.sample,
+            for entry in sample_entries(config, run=bounded_run, which=which, now_ms=now(), size=args.sample,
                                          required=required_attributes(config, needed)):
                 sampled.append({"key": entry["key"], **paced_evaluate(entry)})
         except (Incomplete, rm_common.CliError, rm_common.Unavailable) as error:
             incomplete = str(error)
     except rm_common.CliError as error:
         print(f"CLI failed: {error}", file=sys.stderr)
+        return 66
+    except Incomplete as error:
+        print(str(error), file=sys.stderr)
         return 66
     except (rm_common.UsageError, rm_common.Unavailable) as error:
         print(str(error), file=sys.stderr)
@@ -266,7 +282,8 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms, sle
     strays = [s["key"] for s in sampled
               if pct <= 0 and s["value"] == new_value and s["key"] not in exempt_keys
               and s["reason_kind"] == "TARGET_MATCH"]
-    wrong_seen = not all(c["ok"] for c in internal + excluded) or bool(strays)
+    off_endpoint = (pct <= 0 and hits > 0) or (pct >= 100 and hits < len(considered))
+    wrong_seen = not all(c["ok"] for c in internal + excluded) or bool(strays) or off_endpoint
     ok = incomplete is None and not wrong_seen and sample_ok
     evaluated = len(internal) + len(excluded) + len(sampled)
     summary = {"complete": incomplete is None, "evaluated": evaluated, "pct": pct, "internal": internal,
