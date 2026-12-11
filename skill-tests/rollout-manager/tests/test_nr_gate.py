@@ -4,6 +4,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 import fakes
 import nr_gate
@@ -353,7 +354,7 @@ class HardTests(unittest.TestCase):
     def pooled_evaluate(self, gate, rows, cfg=None):
         nr = fakes.FakeNr(rows)
         return nr_gate.evaluate(gate, T, T + H, step_pct=10, config=cfg or config(),
-                                query_fn=query_fn_from(nr), pooled=True)
+                                query_fn=query_fn_from(nr), pooled=True, now_ms=T + H)
 
     def test_pooled_errors_ignore_summed_count_and_sites(self):
         gate = dict(self.gate(), min_n=50)
@@ -381,7 +382,8 @@ class HardTests(unittest.TestCase):
             path = pathlib.Path(tmp) / "config.json"
             path.write_text(json.dumps(VerdictAndMainTests().two_gates()), encoding="utf-8")
             out = io.StringIO()
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), \
+                    mock.patch.object(nr_gate.time, "time", return_value=(T + H) / 1000):
                 code = nr_gate.main(["--config", str(path), "--since", str(T), "--until", str(T + H),
                                      "--step", "10", "--pooled"], run=fakes.routed(nr=nr),
                                     which=lambda n: "newrelic")
@@ -525,6 +527,36 @@ class HardTests(unittest.TestCase):
                                             "old_rate_pct": 0.005, "flag_rate_pct": 0.002, "downgraded": True})
         self.assertIn("old path shows the same errors: 5 at 2 sites, 0.005% of 100000 rows, "
                       "so this looks like a wider outage, not the flag", result["detail"])
+
+    def test_old_path_total_at_its_limit_stays_hard(self):
+        gate = self.old_gate()
+        gate["old_path"]["n_source"] = {"kind": "facet", "query": self.OLD_TOTAL.replace(
+            "SINCE", "FACET site LIMIT 2 SINCE")}
+        old = self.old_rows({"s1": 1, "s2": 1}, {"o1": 3, "o2": 2})
+
+        def rows(q, s, u):
+            return [{"facet": "a", "value": 50000}, {"facet": "b", "value": 50000}] if "oldtotal" in q else old(q, s, u)
+        result, _ = evaluate(gate, rows)
+        self.assertTrue(result["hard"])
+        self.assertFalse(result["outage"]["downgraded"])
+        self.assertIn("LIMIT", result["outage"]["error"])
+        self.assertIn("hard stands", result["detail"])
+
+    def test_old_path_errors_at_their_limit_stay_hard(self):
+        gate = self.old_gate()
+        gate["old_path"]["source"]["query"] = self.OLD_FACET.replace("LIMIT MAX", "LIMIT 2")
+        result, _ = evaluate(gate, self.old_rows({"s1": 1, "s2": 1}, {"o1": 3, "o2": 2}))
+        self.assertTrue(result["hard"])
+        self.assertIn("LIMIT", result["outage"]["error"])
+
+    def test_capped_flag_path_count_is_not_compared_with_the_old_path(self):
+        gate = self.old_gate()
+        gate["source"]["query"] = self.FACET.replace("LIMIT MAX", "LIMIT 2")
+        result, nr = evaluate(gate, self.old_rows({"s1": 1, "s2": 1}, {"o1": 3, "o2": 2}))
+        self.assertTrue(result["hard"])
+        self.assertFalse(result["outage"]["downgraded"])
+        self.assertIn("LIMIT", result["outage"]["error"])
+        self.assertEqual(self.old_queries(nr), [])
 
     def test_downgraded_window_at_or_under_the_threshold_is_still_a_trip(self):
         gate = self.old_gate()

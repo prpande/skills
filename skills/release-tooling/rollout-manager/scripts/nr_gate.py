@@ -192,16 +192,21 @@ def _errors_source(gate, src, since, until, query_fn, exclusions):
     return result
 
 
-def _old_path_outage(gate, since, until, query_fn, clause, count, total, min_sites):
+def _old_path_outage(gate, since, until, query_fn, clause, count, total, min_sites, flag_capped):
+    if flag_capped:
+        return {"downgraded": False, "error": "the flag-path error count hit its LIMIT, so its rate is a lower bound"}
     old_path = gate["old_path"]
     try:
         old = _errors_source(gate, old_path["source"], since, until, query_fn, clause)
         if any((r.get("value") or 0) > 0 and "facet" not in r for r in old["rows"]):
             raise rm_common.UsageError(f"gate {gate['name']}: old_path source needs a FACET on the site, rows have no facet")
-        old_total = run_source(old_path["n_source"], since, until, query_fn=query_fn)["value"] or 0
+        old_n = run_source(old_path["n_source"], since, until, query_fn=query_fn)
     except (rm_common.Unavailable, rm_common.UsageError) as error:
         problem = "rejected" if isinstance(error, rm_common.UsageError) else "unavailable"
         return {"downgraded": False, "error": f"newrelic {problem}: {error}"}
+    if old["capped"] or old_n["capped"]:
+        return {"downgraded": False, "error": "an old path result hit its LIMIT, rows may be missing"}
+    old_total = old_n["value"] or 0
     old_count = old["value"] or 0
     old_sites = sorted(str(r.get("facet")) for r in old["rows"] if (r.get("value") or 0) > 0)
     old_rate = old_count / old_total * 100 if old_total else 0.0
@@ -219,7 +224,9 @@ def _old_path_note(outage):
                 f"{outage['old_rate_pct']:.3f}% of {outage['old_total']} rows, "
                 "so this looks like a wider outage, not the flag")
     if "error" in outage:
-        return f"; old path query {outage['error'].removeprefix('newrelic ')}, hard stands"
+        if outage["error"].startswith("newrelic "):
+            return f"; old path query {outage['error'].removeprefix('newrelic ')}, hard stands"
+        return f"; old path not judged, {outage['error']}, hard stands"
     return "; old path checked: not a wider outage"
 
 
@@ -294,7 +301,8 @@ def errors_check(gate, since, until, *, config, query_fn, pooled=False):
     if hard and not pooled and ("old_path" in gate or "downstream" in gate):
         outage = {"downgraded": False}
         if "old_path" in gate:
-            outage = _old_path_outage(gate, since, until, query_fn, clause, count, total, hard_cfg["min_sites"])
+            outage = _old_path_outage(gate, since, until, query_fn, clause, count, total, hard_cfg["min_sites"],
+                                      counted["capped"])
             notes += _old_path_note(outage)
         entries = [_downstream_outage(gate, entry, since, until, query_fn) for entry in gate.get("downstream", [])]
         if entries:
