@@ -274,6 +274,59 @@ class MainTests(unittest.TestCase):
         self.assertIsNone(out["sample"]["ok"])
         self.assertLessEqual(sum(sleeps), ld_served.MAX_TOTAL_BACKOFF_SECONDS)
 
+    def test_exhausted_retries_name_the_cli_error(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+        ld.rate_limited_evaluations = set(range(1, 100))
+        ld.rate_limit_body = "rate_limited: quota for this token"
+        cfg = self.config(2)
+        cfg["contexts"]["min_call_interval_seconds"] = 0
+        code, out = self.run_main(cfg, ld)
+        self.assertEqual(code, 66)
+        self.assertIn("quota for this token", out["incomplete_reason"])
+
+    def test_partial_run_that_already_found_a_wrong_context_exits_1(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0, bad_excluded=True))
+        ld.rate_limited_evaluations = set(range(4, 100))
+        cfg = self.config(20)
+        cfg["contexts"]["min_call_interval_seconds"] = 0
+        code, out = self.run_main(cfg, ld)
+        self.assertEqual(code, 1)
+        self.assertFalse(out["complete"])
+        self.assertFalse(out["ok"])
+        self.assertFalse(out["excluded"][0]["ok"])
+        self.assertEqual(out["evaluated"], 3)
+        self.assertIn("rate", out["incomplete_reason"])
+
+    def test_partial_run_at_zero_with_a_stray_already_seen_exits_1(self):
+        flag = fakes.flag_json(fallthrough_pct=0, rules=[fakes.rule("r-and", variation=1)])
+
+        def evaluate(context):
+            return context["key"] in ("i-1", "s-0"), "TARGET_MATCH" if context["key"] in ("i-1", "s-0") \
+                else "FALLTHROUGH", ""
+
+        ld = fakes.FakeLd(flag, evaluator=evaluate)
+        ld.rate_limited_evaluations = set(range(4, 100))
+        cfg = self.config(20)
+        cfg["contexts"]["min_call_interval_seconds"] = 0
+        code, out = self.run_main(cfg, ld)
+        self.assertEqual(code, 1)
+        self.assertFalse(out["complete"])
+        self.assertEqual(out["strays_on_new_path"], ["s-0"])
+
+    def test_cli_failure_partway_keeps_the_partial_result(self):
+        ld = fakes.FakeLd(self.flag(), evaluator=evaluator(0))
+        ld.rate_limited_evaluations = {3}
+        ld.rate_limit_body = "internal server error from upstream"
+        cfg = self.config(20)
+        cfg["contexts"]["min_call_interval_seconds"] = 0
+        code, out = self.run_main(cfg, ld)
+        self.assertEqual(code, 66)
+        self.assertFalse(out["complete"])
+        self.assertIn("internal server error from upstream", out["incomplete_reason"])
+        self.assertEqual(len(out["internal"]), 1)
+        self.assertEqual(len(out["excluded"]), 1)
+        self.assertEqual(out["evaluated"], 2)
+
     def test_run_stops_at_its_time_limit_and_prints_partial_result(self):
         sleeps = []
         code, out = self.run_main(self.config(20), fakes.FakeLd(self.flag(), evaluator=evaluator(0)),

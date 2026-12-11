@@ -59,15 +59,19 @@ it exits 1.
    - **1:** at 0%, this includes a sampled context that individual or context
      targeting still serves the new path and that is not a listed internal
      context (contexts served by another unchanged rule are not counted). Report which contexts got what, open a trip with
-     `--kind served-mismatch` and push a notification.
+     `--kind served-mismatch` and push a notification. With
+     `"complete": false` the run stopped early after a wrong context:
+     report "N contexts wrong, the rest unchecked" with `evaluated` and
+     `incomplete_reason`.
    - **64 or 66:** the served check did not finish: bad usage, `ldcli` or
      the evaluate call failed, an evaluation returned an error or a
      non-Boolean value, LaunchDarkly kept rate limiting it, or it reached
-     its time limit. After rate limiting or the time limit the JSON still
-     lists what was evaluated, with
-     `"complete": false` and `incomplete_reason`; a partial result is
-     never a pass. Report that the served values are unchecked, push a
-     notification and open a trip with `--kind served-mismatch`.
+     its time limit. Once evaluations have started, a 66 still prints what
+     was evaluated, with `"complete": false`, `evaluated` and
+     `incomplete_reason`; every context it got to was as expected, and a
+     partial result is never a pass. Report that the served values are
+     unchecked, push a notification and open a trip with
+     `--kind served-mismatch`.
 5. Report one line: flag, from → to, version, time Z, "verified" (add
    "served values unchecked" or the mismatch when step 4 did not exit 0).
    Push a notification.

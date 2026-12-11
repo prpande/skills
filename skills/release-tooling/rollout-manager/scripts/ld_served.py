@@ -1,9 +1,10 @@
 """Check what LaunchDarkly actually serves: internal, excluded and sampled ordinary contexts.
 
 Usage: ld_served.py --config <config.json> [--sample <n>] [--max-seconds <s>]
-Exit 0 as the plan expects, 1 not, 64 config or usage error, 66 a CLI unavailable, or a run that
-LaunchDarkly kept rate limiting or that reached its time limit (partial JSON with "complete": false
-is printed).
+Exit 0 as the plan expects, 1 not (also when a run stopped early after a wrong context), 64 config
+or usage error, 66 a CLI unavailable before any evaluation, or a run stopped early by a CLI failure,
+rate limiting or its time limit with every evaluated context as expected. A run stopped early prints
+partial JSON with "complete": false.
 """
 import argparse
 import json
@@ -120,7 +121,8 @@ def _evaluate_instance(argv, run, sleep, deadline=None):
             hinted = RETRY_AFTER.search(text)
             wait = min(int(hinted.group(1)), MAX_RETRY_AFTER_SECONDS) if hinted else backoff
             if backoff is None or waited + wait > MAX_TOTAL_BACKOFF_SECONDS:
-                raise RateLimited(f"LaunchDarkly rate limited evaluate-instance after {attempt} attempts") from None
+                raise RateLimited(f"LaunchDarkly rate limited evaluate-instance after {attempt} attempts: "
+                                  f"{error}") from None
             if deadline is not None:
                 deadline.allow_wait(wait)
             sleep(wait)
@@ -249,7 +251,7 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms, sle
             for entry in sample_entries(config, run=run, which=which, now_ms=now(), size=args.sample,
                                          required=required_attributes(config, needed)):
                 sampled.append({"key": entry["key"], **paced_evaluate(entry)})
-        except Incomplete as error:
+        except (Incomplete, rm_common.CliError, rm_common.Unavailable) as error:
             incomplete = str(error)
     except rm_common.CliError as error:
         print(f"CLI failed: {error}", file=sys.stderr)
@@ -264,8 +266,11 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms, sle
     strays = [s["key"] for s in sampled
               if pct <= 0 and s["value"] == new_value and s["key"] not in exempt_keys
               and s["reason_kind"] == "TARGET_MATCH"]
-    ok = incomplete is None and all(c["ok"] for c in internal + excluded) and sample_ok and not strays
-    summary = {"complete": incomplete is None, "pct": pct, "internal": internal, "excluded": excluded, "strays_on_new_path": strays,
+    wrong_seen = not all(c["ok"] for c in internal + excluded) or bool(strays)
+    ok = incomplete is None and not wrong_seen and sample_ok
+    evaluated = len(internal) + len(excluded) + len(sampled)
+    summary = {"complete": incomplete is None, "evaluated": evaluated, "pct": pct, "internal": internal,
+               "excluded": excluded, "strays_on_new_path": strays,
                "sample": {"n": len(sampled), "considered": len(considered), "hits": hits,
                           "share": hits / len(considered) if considered else None,
                           "ok": sample_ok if incomplete is None else None,
@@ -273,9 +278,10 @@ def main(argv=None, *, run=subprocess.run, which=None, now=rm_common.now_ms, sle
                "ok": ok}
     if incomplete:
         summary["incomplete_reason"] = incomplete
-        rm_common.emit(summary, f"INCOMPLETE, not a pass: {incomplete}; {len(internal)} internal, "
+        found = "NOT as expected, rest unchecked" if wrong_seen else "INCOMPLETE, not a pass"
+        rm_common.emit(summary, f"{found}: {incomplete}; {len(internal)} internal, "
                                 f"{len(excluded)} excluded, {len(sampled)} sampled contexts evaluated")
-        return 66
+        return 1 if wrong_seen else 66
     note = "; too few contexts to tell zero hits from a correct step" if zero_hits_unconfirmed(hits, len(considered), pct) else ""
     rm_common.emit(summary, f"{'as expected' if ok else 'NOT as expected'}: {hits}/{len(considered)} "
                             f"sampled contexts on the new path at {pct:g}%{note}"

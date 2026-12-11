@@ -33,7 +33,8 @@ report-only. Those never trigger `off` without the user's words.
 5. Run `ld_served.py` with a 10-minute tool timeout (600000 ms); it stops
    itself at 9 minutes. Ordinary contexts must now get the old path. Exit 1,
    64 or 66 is not a reason to skip step 4: report the contexts that got the
-   new path or that the served values are unchecked, open a trip with
+   new path (with `"complete": false`, add that the rest are unchecked) or
+   that the served values are unchecked, open a trip with
    `--kind served-mismatch` and push a notification. Then report in one
    line with the evidence.
 6. **App flags:** say that devices pick up the change on their next flag
