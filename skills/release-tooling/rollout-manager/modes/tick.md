@@ -35,7 +35,9 @@ Run `ld_state.py`. If the live version differs from `state.flag_version`:
 2. For each due window, oldest first:
    1. Each window is `[start, end, step]`. Run
       `nr_gate.py --config <f>/config.json --since <start> --until <end> --step <step>`.
-   2. Exit 64: stop this rollout and report the config error.
+   2. Exit 64: stop this rollout and report the config error. If the error
+      is a missing `hard.min_rows_for_rate`, propose 1,000 per `modes/plan.md`
+      section 3; adding it needs the user's go, then re-approval.
    3. Exit 66: stop checking this rollout for this tick, and record no later
       window. The window stays the earliest due one and is tried again next
       tick. `windows` writes it off once it is past New Relic retention. To

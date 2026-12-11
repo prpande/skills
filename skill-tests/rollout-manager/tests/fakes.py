@@ -208,7 +208,7 @@ def example_config(**overrides):
                      "sample_size": 200},
         "newrelic": {"accounts": {"main": "0"}, "retention_days": 8},
         "gates": [],
-        "hard": {"min_sites": 2, "max_rate_pct": 0.1, "wrong_host_share": 0.5},
+        "hard": {"min_sites": 2, "max_rate_pct": 0.1, "min_rows_for_rate": 1000, "wrong_host_share": 0.5},
         "exclusions": [],
         "flag_off_grant": True, "rollback_lag_measured": False,
         "hold_at_100_days": 14,

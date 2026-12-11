@@ -48,7 +48,7 @@ value. Times are epoch milliseconds, UTC. Weights are thousandths, so 1% =
 | `newrelic.accounts` | `{"<name>": "<account id>"}`; gates name an account |
 | `newrelic.retention_days` | windows older than this cannot be checked (default 8); `approve` refuses unless it covers the slowest cadence plus the largest baseline `offset_hours`, 5 minutes of settle time and 30 minutes of late cron fire |
 | `gates` | the core gate and extras (see `gates.md`) |
-| `hard` | `{"min_sites": 2, "max_rate_pct": 0.1, "min_rows_for_rate": 1000, "wrong_host_share": 0.5}`; the rate counts toward `hard` only in a window with at least `min_rows_for_rate` flag-path rows |
+| `hard` | `{"min_sites": 2, "max_rate_pct": 0.1, "min_rows_for_rate": 1000, "wrong_host_share": 0.5}`; every key is required; the rate counts toward `hard` only in a window with at least `min_rows_for_rate` flag-path rows |
 | `exclusions` | `[{"where": "<NRQL condition>", "reason", "evidence"}]`: 500s that don't count |
 | `flag_off_grant` | `true` unless the user struck it at approval |
 | `rollback_lag_measured` | app flags: whether a flag-off's time to reach devices has been measured |

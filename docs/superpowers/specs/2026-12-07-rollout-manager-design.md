@@ -408,7 +408,7 @@ plan threshold (3% by default; cached flag values cause a little).
 |---|---|---|
 | `clean` | every rule passed with enough data, no cap hit | 0 |
 | `trip` | a rule failed; report "RULE TRIPPED", the user decides | 1 |
-| `hard` | countable 500s at 2+ sites, or above 0.1% of flag-path rows in an interval with at least `hard.min_rows_for_rate` (1,000) flag-path rows, or the wrong-host backstop | 2 |
+| `hard` | countable 500s at 2+ sites, or above 0.1% of flag-path rows in an interval with at least `hard.min_rows_for_rate` flag-path rows (required in every config, 1,000 proposed), or the wrong-host backstop | 2 |
 | `thin` | a query capped, New Relic unavailable, a wrong-host result it cannot judge, or no gates; not clean, not a trip | 3 |
 | `short` | nothing failed, and a rule had fewer rows than `min_n`; the window counts as checked, and the step needs a clean pooled check (section 7) | 4 |
 | `empty` | nothing failed or capped, and every errors gate counted 0 flag-path rows (new path dark, or no New Relic ingest); the window counts as checked, never as clean or short, and no automatic step follows it: the session tells ingest from dark with one service-wide count and asks the user | 5 |

@@ -698,6 +698,11 @@ class ValidateConfigTests(Base):
                 self.config = rm_common.read_json(EXAMPLE)
                 self.assertIn(path, self.paths("--allow-placeholders", mutate=mutate))
 
+    def test_hard_min_rows_for_rate_is_required(self):
+        self.config = rm_common.read_json(EXAMPLE)
+        mutate = lambda c: c["hard"].pop("min_rows_for_rate")  # noqa: E731
+        self.assertIn("hard.min_rows_for_rate", self.paths("--allow-placeholders", mutate=mutate))
+
     def gate(self, name):
         return next(g for g in self.config["gates"] if g["name"] == name)
 

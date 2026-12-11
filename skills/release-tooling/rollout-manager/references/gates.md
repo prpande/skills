@@ -20,8 +20,9 @@ parts and writes what it decided into the check report.
      steps stop until the user re-approves.
    - **Verdict:** countable rows at 2+ sites give `hard`. So does a rate
      above `hard.max_rate_pct` (0.1%) of flag-path rows, but only in an
-     interval with at least `hard.min_rows_for_rate` flag-path rows (default
-     1,000). Below that, one error is not a rate. Every counted
+     interval with at least `hard.min_rows_for_rate` flag-path rows. Below
+     that, one error is not a rate. The key has no default: without it the
+     gate exits 64 unless the site prong already gives `hard`. Every counted
      code feeds that rule, 4xx included, so a 4xx code in the query can
      switch the flag off under the grant. List only 4xx codes the change
      could cause that never occur in ordinary traffic. Any count above

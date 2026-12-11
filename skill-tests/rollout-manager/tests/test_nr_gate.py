@@ -559,6 +559,16 @@ class HardTests(unittest.TestCase):
         result, _ = evaluate(self.gate(), self.rows({"s1": 1, "s2": 1}, total=4))
         self.assertTrue(result["hard"])
 
+    def test_missing_min_rows_for_rate_is_a_config_error_unless_sites_make_it_hard(self):
+        cfg = config()
+        del cfg["hard"]["min_rows_for_rate"]
+        for total in (4, 100000):
+            with self.subTest(total=total):
+                with self.assertRaisesRegex(rm_common.UsageError, "min_rows_for_rate"):
+                    evaluate(self.gate(), self.rows({"s1": 1}, total=total), cfg=cfg)
+        result, _ = evaluate(self.gate(), self.rows({"s1": 1, "s2": 1}, total=4), cfg=cfg)
+        self.assertTrue(result["hard"])
+
 
 class VerdictAndMainTests(unittest.TestCase):
     def test_verdict_precedence(self):
@@ -676,6 +686,13 @@ class VerdictAndMainTests(unittest.TestCase):
     def test_gate_missing_source_without_hard_exits_64(self):
         bad = {k: v for k, v in self.two_gates()["gates"][0].items() if k != "source"}
         code, out = self.run_main(config(gates=[bad]), fakes.FakeNr(lambda q, s, u: []))
+        self.assertEqual(code, 64)
+        self.assertEqual(out, "")
+
+    def test_missing_min_rows_for_rate_without_hard_exits_64(self):
+        cfg = config(gates=[HardTests().gate()])
+        del cfg["hard"]["min_rows_for_rate"]
+        code, out = self.run_main(cfg, fakes.FakeNr(HardTests().rows({"s1": 1})))
         self.assertEqual(code, 64)
         self.assertEqual(out, "")
 

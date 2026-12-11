@@ -19,7 +19,6 @@ CAP = 5000
 SITE_CHUNK = 250
 DEFAULT_FACET_LIMIT = 10
 EXIT = {"clean": 0, "trip": 1, "hard": 2, "thin": 3, "short": 4, "empty": 5}
-DEFAULT_MIN_ROWS_FOR_RATE = 1000
 RULES = ("max_count", "max_rate", "max_ratio_vs_baseline", "max_ratio_vs_control", "min_share", "max_share")
 SHARE_RULES = ("min_share", "max_share")
 SHARE_MARGIN_SIGMAS = 3
@@ -205,8 +204,11 @@ def errors_check(gate, since, until, *, config, query_fn, pooled=False):
             raise
         total = None
         denominator_problem = "rejected" if isinstance(error, rm_common.UsageError) else "unavailable"
+    min_rows = hard_cfg.get("min_rows_for_rate")
+    if min_rows is None and not hard_by_sites:
+        raise rm_common.UsageError(f"gate {gate['name']}: config has no hard.min_rows_for_rate")
     rate_pct = count / total * 100 if total else 0.0
-    rate_counts = total is not None and total >= hard_cfg.get("min_rows_for_rate", DEFAULT_MIN_ROWS_FOR_RATE)
+    rate_counts = min_rows is not None and total is not None and total >= min_rows
     hard = hard_by_sites or (rate_counts and rate_pct > hard_cfg["max_rate_pct"])
     excluded = []
     for e in exclusions:

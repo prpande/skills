@@ -700,7 +700,7 @@ def _config_problems(config, allow_placeholders):
         out.number(hard, "min_sites", "hard.min_sites", required=True, minimum=1, integer=True)
         out.number(hard, "max_rate_pct", "hard.max_rate_pct", required=True, minimum=0)
         out.number(hard, "wrong_host_share", "hard.wrong_host_share", required=True, above=0, maximum=1)
-        out.number(hard, "min_rows_for_rate", "hard.min_rows_for_rate", minimum=0)
+        out.number(hard, "min_rows_for_rate", "hard.min_rows_for_rate", required=True, minimum=0)
     for i, entry in enumerate(out.listing(config, "exclusions", "exclusions") or []):
         for key in ("where", "reason"):
             if not isinstance(entry, dict) or not _is_text(entry.get(key)):
