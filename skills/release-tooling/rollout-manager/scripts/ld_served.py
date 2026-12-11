@@ -146,7 +146,7 @@ def evaluate(config, context, *, run=subprocess.run, ldcli="ldcli", sleep=time.s
 
 
 def sees_zero_hits(n, pct):
-    """True when a correct step would show no hits in n contexts less than 1% of the time."""
+    """True when a correct step would show no hits in n contexts at most 1% of the time."""
     return n > 0 and (1 - pct / 100) ** n <= ZERO_HIT_ODDS
 
 

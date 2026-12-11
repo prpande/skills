@@ -35,8 +35,8 @@ parts and writes what it decided into the check report.
      Errors at 2+ sites give `hard` even when the `n_source` query is
      unavailable or rejected; the total and rate are then reported as unknown.
      A count above the threshold fails the gate in that case too, with the
-     rate unknown. An errors row with a value above 0 and no `facet` exits 64,
-     and so does a `min_n` above 0 with no `n` column.
+     rate unknown. An errors row with a value above 0 and no `facet` exits 64.
+     For the other rules, a `min_n` above 0 with no `n` column exits 64.
      Likewise, once `hard` is established, an exclusion-count query that is
      unavailable or rejected does not undo it; that exclusion is listed with
      a null count and its own error.
@@ -96,7 +96,7 @@ sites on the new path over all distinct sites, scored by `max_share` with
 `threshold_factor` 1.5, so the share may not exceed 1.5 times the step,
 widened for sampling noise and never below one site (see Rule results). At
 40 sites and a 1% step it passes up to 2 sites and fails at 3, which
-chance gives well under 1% of windows, while a real leak of many sites
+chance gives in under 1% of windows (about 0.8%), while a real leak of many sites
 still fails. At high steps the cap passes everything; the leak check above
 needs an absolute `threshold` and a source that counts the leaking sites.
 
