@@ -673,6 +673,17 @@ class HardTests(unittest.TestCase):
         self.assertIn("; downstream ledger: other callers at 0.300% of 20000 calls vs ours 0.100%, "
                       "looks like a wider outage", result["detail"])
 
+    def test_capped_flag_path_count_is_not_compared_downstream(self):
+        gate = self.down_gate()
+        gate["source"]["query"] = self.FACET.replace("LIMIT MAX", "LIMIT 2")
+        callers = {"us": (2, 1000), "billing": (30, 10000)}
+        result, nr = evaluate(gate, self.down_rows(callers))
+        self.assertTrue(result["hard"])
+        entry = result["outage"]["downstream"][0]
+        self.assertFalse(entry["downgraded"])
+        self.assertIn("LIMIT", entry["error"])
+        self.assertEqual(self.down_queries(nr), [])
+
     def test_downstream_failures_too_few_to_explain_the_flag_errors_stay_hard(self):
         callers = {"us": (1, 10000), "billing": (1, 10000)}
         result, _ = evaluate(self.down_gate(), self.down_rows(callers, flag_sites={"s1": 5000, "s2": 5000}))

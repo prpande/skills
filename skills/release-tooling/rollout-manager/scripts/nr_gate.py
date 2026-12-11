@@ -230,8 +230,11 @@ def _old_path_note(outage):
     return "; old path checked: not a wider outage"
 
 
-def _downstream_outage(gate, entry, since, until, query_fn, flag_count):
+def _downstream_outage(gate, entry, since, until, query_fn, flag_count, flag_capped):
     name = entry["name"]
+    if flag_capped:
+        return {"name": name, "downgraded": False,
+                "error": "the flag-path error count hit its LIMIT, so it cannot be compared"}
     try:
         result = run_source(entry["source"], since, until, query_fn=query_fn)
         if any("n" not in r for r in result["rows"]):
@@ -304,7 +307,7 @@ def errors_check(gate, since, until, *, config, query_fn, pooled=False):
             outage = _old_path_outage(gate, since, until, query_fn, clause, count, total, hard_cfg["min_sites"],
                                       counted["capped"])
             notes += _old_path_note(outage)
-        entries = [_downstream_outage(gate, entry, since, until, query_fn, count) for entry in gate.get("downstream", [])]
+        entries = [_downstream_outage(gate, entry, since, until, query_fn, count, counted["capped"]) for entry in gate.get("downstream", [])]
         if entries:
             outage["downstream"] = entries
             outage["downgraded"] = outage["downgraded"] or any(e["downgraded"] for e in entries)
