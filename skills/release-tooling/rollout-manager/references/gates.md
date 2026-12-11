@@ -158,7 +158,9 @@ approves. Record every created id, then read each one back.
   Without it, a facet that returns exactly its `LIMIT` rows (10 when no
   LIMIT, 5,000 for MAX) is capped, and the gate's result is `thin`. A capped
   `max_count` or errors count already above its threshold fails instead:
-  the rows seen are enough to trip it.
+  the rows seen are enough to trip it. An errors gate with `old_path` or
+  `downstream` takes no `ranking: true` on any of its sources: the
+  wider-outage check needs to know when a count was cut off.
 - `baseline` takes `offset_hours` (168 = one week).
 
 ### Placeholders

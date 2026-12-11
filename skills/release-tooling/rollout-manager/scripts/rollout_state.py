@@ -616,6 +616,22 @@ def _check_downstream(path, gate, out):
             out.add(f"{where}.source.query.facet", "a downstream query needs a FACET clause on the caller")
 
 
+def _refuse_ranking(path, gate, out):
+    sources = {"source": gate.get("source"), "n_source": gate.get("n_source")}
+    old_path = gate.get("old_path")
+    if isinstance(old_path, dict):
+        sources["old_path.source"] = old_path.get("source")
+        sources["old_path.n_source"] = old_path.get("n_source")
+    downstream = gate.get("downstream")
+    for j, entry in enumerate(downstream if isinstance(downstream, list) else []):
+        if isinstance(entry, dict):
+            sources[f"downstream[{j}].source"] = entry.get("source")
+    for where, source in sources.items():
+        if isinstance(source, dict) and source.get("ranking") is True:
+            out.add(f"{path}.{where}.ranking",
+                    "the wider-outage check needs complete counts, and ranking hides a result cut off at its LIMIT")
+
+
 def _check_gate(i, gate, config, accounts, out):
     path = f"gates[{i}]"
     if not isinstance(gate, dict):
@@ -676,6 +692,8 @@ def _check_gate(i, gate, config, accounts, out):
             out.add(f"{path}.source.query.exclusions", "exclusions are configured but the query has no {exclusions}")
         _check_old_path(path, gate, config, out)
         _check_downstream(path, gate, out)
+        if "old_path" in gate or "downstream" in gate:
+            _refuse_ranking(path, gate, out)
     other = {"max_ratio_vs_baseline": "baseline", "max_ratio_vs_control": "control"}.get(rule)
     if other:
         side = out.mapping(gate, other, f"{path}.{other}")

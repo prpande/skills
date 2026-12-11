@@ -857,6 +857,35 @@ class ValidateConfigTests(Base):
             config["gates"][2]["downstream"] = [json.loads(json.dumps(self.DOWNSTREAM))]
         self.assertIn("gates[2].downstream", self.paths("--allow-placeholders", mutate=mutate))
 
+    def test_outage_check_sources_refuse_ranking(self):
+        def first_downstream(gate):
+            return gate["downstream"][0]["source"]
+        sources = {
+            "gates[0].source.ranking": lambda g: g["source"],
+            "gates[0].n_source.ranking": lambda g: g["n_source"],
+            "gates[0].old_path.source.ranking": lambda g: g["old_path"]["source"],
+            "gates[0].old_path.n_source.ranking": lambda g: g["old_path"]["n_source"],
+            "gates[0].downstream[0].source.ranking": first_downstream,
+        }
+        for path, pick in sources.items():
+            with self.subTest(path):
+                def mutate(config, pick=pick):
+                    self.with_old_path(config)
+                    self.with_downstream(config)
+                    pick(config["gates"][0])["ranking"] = True
+                self.config = rm_common.read_json(EXAMPLE)
+                self.assertIn(path, self.paths("--allow-placeholders", mutate=mutate))
+
+    def test_ranking_false_on_outage_check_sources_validates(self):
+        def mutate(config):
+            self.with_old_path(config)
+            self.with_downstream(config)
+            gate = config["gates"][0]
+            for source in (gate["source"], gate["n_source"], gate["old_path"]["source"],
+                           gate["old_path"]["n_source"], gate["downstream"][0]["source"]):
+                source["ranking"] = False
+        self.assertEqual(self.paths("--allow-placeholders", mutate=mutate), [])
+
     def test_malformed_gate_numbers_and_source_flags_are_reported(self):
         cases = {
             "gates[0].per": [0, -1, "2", True],
@@ -877,6 +906,8 @@ class ValidateConfigTests(Base):
                     self.assertIn(path, self.paths("--allow-placeholders", mutate=mutate))
         for good in (True, False):
             self.config = rm_common.read_json(EXAMPLE)
+            self.config["gates"][0].pop("old_path")
+            self.config["gates"][0].pop("downstream")
             self.config["gates"][0]["source"]["ranking"] = good
             self.config["gates"][0]["per"] = 2
             self.assertEqual(self.paths("--allow-placeholders"), [])
