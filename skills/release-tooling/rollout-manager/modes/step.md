@@ -49,15 +49,29 @@ it exits 1.
      and open a trip with `--kind assert-failed`. Make no further change
      until the user decides. The snapshot in `ld-snapshots/` shows the flag
      as it was before.
-4. Run `ld_served.py --config <f>/config.json`.
-   - **0:** served values are as expected.
+4. Run `ld_served.py --config <f>/config.json` with a 10-minute tool
+   timeout (600000 ms): it paces its calls and stops itself at 9 minutes.
+   - **0:** served values are as expected. If the sample saw zero hits,
+     `sample.detects_zero` is false and the step is above 0%, the sample
+     was too small to tell a step that serves nobody from a correct one:
+     report the served share as unconfirmed. The pooled check over the step
+     covers it, and a step with no flag-path rows is never clean.
    - **1:** at 0%, this includes a sampled context that individual or context
      targeting still serves the new path and that is not a listed internal
      context (contexts served by another unchanged rule are not counted). Report which contexts got what, open a trip with
-     `--kind served-mismatch` and push a notification.
-   - **64 or 66:** the served check did not run (bad usage, `ldcli` or the
-     evaluate call failed, or an evaluation returned an error or a non-Boolean value). Report that the served values are unchecked,
-     push a notification and open a trip with `--kind served-mismatch`.
+     `--kind served-mismatch` and push a notification. With
+     `"complete": false` the run stopped early after a wrong context:
+     report "N contexts wrong, the rest unchecked" with `evaluated` and
+     `incomplete_reason`.
+   - **64 or 66:** the served check did not finish: bad usage, `ldcli` or
+     the evaluate call failed, an evaluation returned an error or a
+     non-Boolean value, LaunchDarkly kept rate limiting it, or it reached
+     its time limit. Once evaluations have started, a 66 still prints what
+     was evaluated, with `"complete": false`, `evaluated` and
+     `incomplete_reason`; every context it got to was as expected, and a
+     partial result is never a pass. Report that the served values are
+     unchecked, push a notification and open a trip with
+     `--kind served-mismatch`.
 5. Report one line: flag, from → to, version, time Z, "verified" (add
    "served values unchecked" or the mismatch when step 4 did not exit 0).
    Push a notification.

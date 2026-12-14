@@ -37,6 +37,10 @@ class Unavailable(Exception):
     """CLI or account unavailable: exit 66."""
 
 
+class TimedOut(Unavailable):
+    """A CLI call ran past its timeout."""
+
+
 class CliError(Exception):
     def __init__(self, message, stdout="", stderr=""):
         super().__init__(message)
@@ -230,7 +234,7 @@ def run_json(argv, *, run=subprocess.run, timeout=120):
     except FileNotFoundError as error:
         raise Unavailable(f"{argv[0]} could not start: {error}") from None
     except subprocess.TimeoutExpired:
-        raise Unavailable(f"{argv[0]} timed out after {timeout}s") from None
+        raise TimedOut(f"{argv[0]} timed out after {timeout:g}s") from None
     if proc.returncode != 0:
         raise CliError(f"{pathlib.Path(argv[0]).name} exited {proc.returncode}: "
                        f"{(proc.stderr or proc.stdout or '').strip()[:500]}",
