@@ -77,19 +77,29 @@ progress file, and send nothing.
 
 Otherwise:
 
-1. Send it with `mcp__plugin_slack_slack__slack_send_message` to channel
-   `C0C205Q34SX`, not as a thread reply. This is the one channel besides
-   the PR threads in `C0C15VC8Y0Z` pr-watch posts to
+1. Hand it to the outbox the way the user's own outbox rule says. When
+   that rule names a draft ledger (`orch outbox add`), write two files in
+   the scratchpad: a header (`Review ask for [<title>](<url>)` and the
+   `For ...` line's destination) and the message above as the body, then
+   add it with `--dest <channel name, or none>`, `--pr <owner>/<repo>#<N>`
+   and `--head <head from section 1 step 1>`. The ledger posts it while
+   the user is active and drops it if the head moves first. When the user
+   has no such rule, send it with `mcp__plugin_slack_slack__slack_send_message`
+   to channel `C0C205Q34SX`, not as a thread reply. Either way this is the
+   one channel besides the PR threads in `C0C15VC8Y0Z` pr-watch posts to
    (`pr-watch/steps/06-notify.md`).
 2. Write `review_ask` in the PR's progress file straight away, before
    anything else can fail: `{"drafted_at": "<iso utc now>", "outbox_ts":
-   "<ts of the sent message>", "destination": "<channel id or none>"}`.
-3. Read the message back once with `slack_read_thread` and check the PR
-   link rendered as a link. A link that did not render is
-   reported in the conversation; the message is not edited.
+   "<ts of the sent message, or null when queued>", "outbox_draft": "<the
+   ledger's draft id, or null when sent directly>", "destination":
+   "<channel id or none>"}`.
+3. After a direct send only, read the message back once with
+   `slack_read_thread` and check the PR link rendered as a link. A link
+   that did not render is reported in the conversation; the message is
+   not edited.
 4. If the PR's `slack_ts` is set, or "Finding the thread" in
    `pr-watch/steps/06-notify.md` finds an existing thread, post the
    `review ask` row there. Do not start a thread for it.
 
-The send is once per PR: a recorded `review_ask` ends it, and the poller
+The ask is once per PR: a recorded `review_ask` ends it, and the poller
 never raises the event for a PR whose `review_ask` is set.
