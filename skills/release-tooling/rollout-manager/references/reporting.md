@@ -66,5 +66,6 @@ exclusion:
 
 ## Slack
 
-Draft only when the user asks, and only to the user's own outbox. Never post
-elsewhere.
+Draft only when the user asks, and only to the user's own outbox, handed over
+the way the user's outbox rule says (a draft ledger such as `orch outbox add`
+when the rule names one). Never post elsewhere.
