@@ -4,7 +4,7 @@
 |---|---|
 | `ld_state.py` | `ldcli flags get --project <p> --flag <k> -o json` |
 | `ld_step.py` | `ldcli flags update --project <p> --flag <k> --semantic-patch --data '<json>' -o json` |
-| `ld_served.py` | `ldcli contexts evaluate-instance --project <p> --environment <e> --data '<context json>' -o json` |
+| `ld_served.py` | `ldcli contexts evaluate-instance --project <p> --environment <e> --data '<context json>' -o json`, paced and retried on 429 |
 | `adopt` mode (by hand) | `ldcli audit-log list --spec "proj/<p>:env/*:flag/<k>" -o json` |
 
 ## Semantic patch bodies

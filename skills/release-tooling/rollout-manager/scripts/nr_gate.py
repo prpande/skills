@@ -1,7 +1,9 @@
 """Run a rollout's New Relic gates over one window and print a verdict.
 
-Usage: nr_gate.py --config <config.json> --since <ms> --until <ms> --step <pct>
-Exit 0 clean, 1 trip, 2 hard, 3 thin, 64 config or usage error, 66 newrelic unavailable.
+Usage: nr_gate.py --config <config.json> --since <ms> --until <ms> --step <pct> [--pooled]
+--pooled judges a whole step: errors gates use only the rate prong, max_count gates pass (judged per window).
+Exit 0 clean, 1 trip, 2 hard, 3 thin, 4 short, 5 empty (no flag-path rows), 64 config or usage error,
+66 newrelic unavailable.
 Never touches LaunchDarkly.
 """
 import argparse
@@ -9,15 +11,18 @@ import math
 import re
 import subprocess
 import sys
+import time
 
 import rm_common
 
 CAP = 5000
 SITE_CHUNK = 250
 DEFAULT_FACET_LIMIT = 10
-EXIT = {"clean": 0, "trip": 1, "hard": 2, "thin": 3}
+EXIT = {"clean": 0, "trip": 1, "hard": 2, "thin": 3, "short": 4, "empty": 5}
 RULES = ("max_count", "max_rate", "max_ratio_vs_baseline", "max_ratio_vs_control", "min_share", "max_share")
 SHARE_RULES = ("min_share", "max_share")
+SHARE_MARGIN_SIGMAS = 3
+OUTAGE_RATE_FACTOR = 0.5
 SOURCE_KEYS = ("source", "baseline", "control", "n_source")
 QUERY_REJECTED = re.compile(r"syntax error|nrql[_ ]syntax|parse error|failed to parse|invalid nrql|"
                             r"mismatched input|extraneous input|no viable alternative", re.I)
@@ -75,10 +80,19 @@ def require_limit_max(template):
         raise rm_common.UsageError(f"a raw query needs LIMIT MAX, or New Relic truncates it silently: {template}")
 
 
+def gate_sources(gate):
+    """(key, source) pairs for every source a gate carries, including the old_path ones."""
+    for key in SOURCE_KEYS:
+        yield key, gate.get(key)
+    old_path = gate.get("old_path")
+    if isinstance(old_path, dict):
+        for key in ("source", "n_source"):
+            yield f"old_path.{key}", old_path.get(key)
+
+
 def validate_config(config):
     for gate in config["gates"]:
-        for key in SOURCE_KEYS:
-            src = gate.get(key)
+        for _, src in gate_sources(gate):
             if isinstance(src, dict) and src.get("kind") == "raw":
                 require_limit_max(src["query"])
 
@@ -178,7 +192,84 @@ def _errors_source(gate, src, since, until, query_fn, exclusions):
     return result
 
 
-def errors_check(gate, since, until, *, config, query_fn):
+def _old_path_outage(gate, since, until, query_fn, clause, count, total, min_sites, flag_capped):
+    if flag_capped:
+        return {"downgraded": False, "error": "the flag-path error count hit its LIMIT, so its rate is a lower bound"}
+    old_path = gate["old_path"]
+    try:
+        old = _errors_source(gate, old_path["source"], since, until, query_fn, clause)
+        if any((r.get("value") or 0) > 0 and "facet" not in r for r in old["rows"]):
+            raise rm_common.UsageError(f"gate {gate['name']}: old_path source needs a FACET on the site, rows have no facet")
+        old_n = run_source(old_path["n_source"], since, until, query_fn=query_fn)
+    except (rm_common.Unavailable, rm_common.UsageError) as error:
+        problem = "rejected" if isinstance(error, rm_common.UsageError) else "unavailable"
+        return {"downgraded": False, "error": f"newrelic {problem}: {error}"}
+    if old["capped"] or old_n["capped"]:
+        return {"downgraded": False, "error": "an old path result hit its LIMIT, rows may be missing"}
+    old_total = old_n["value"] or 0
+    old_count = old["value"] or 0
+    old_sites = sorted(str(r.get("facet")) for r in old["rows"] if (r.get("value") or 0) > 0)
+    old_rate = old_count / old_total * 100 if old_total else 0.0
+    flag_rate = count / total * 100 if total else None
+    wider = bool(total and old_total > 0 and len(old_sites) >= min_sites
+                 and old_rate >= OUTAGE_RATE_FACTOR * flag_rate)
+    return {"old_count": old_count, "old_sites": old_sites, "old_total": old_total,
+            "old_rate_pct": round(old_rate, 6), "flag_rate_pct": None if flag_rate is None else round(flag_rate, 6),
+            "downgraded": wider}
+
+
+def _old_path_note(outage):
+    if outage["downgraded"]:
+        return (f"; old path shows the same errors: {outage['old_count']} at {len(outage['old_sites'])} sites, "
+                f"{outage['old_rate_pct']:.3f}% of {outage['old_total']} rows, "
+                "so this looks like a wider outage, not the flag")
+    if "error" in outage:
+        if outage["error"].startswith("newrelic "):
+            return f"; old path query {outage['error'].removeprefix('newrelic ')}, hard stands"
+        return f"; old path not judged, {outage['error']}, hard stands"
+    return "; old path checked: not a wider outage"
+
+
+def _downstream_outage(gate, entry, since, until, query_fn, flag_count, not_comparable):
+    name = entry["name"]
+    if not_comparable:
+        return {"name": name, "downgraded": False, "error": not_comparable}
+    try:
+        result = run_source(entry["source"], since, until, query_fn=query_fn)
+        if any("n" not in r for r in result["rows"]):
+            raise rm_common.UsageError(f"gate {gate['name']}: downstream {name} rows need value and n (AS value, AS n)")
+    except (rm_common.Unavailable, rm_common.UsageError) as error:
+        problem = "rejected" if isinstance(error, rm_common.UsageError) else "unavailable"
+        return {"name": name, "downgraded": False, "error": f"newrelic {problem}: {error}"}
+    if result["capped"]:
+        return {"name": name, "downgraded": False, "error": "result hit its LIMIT, callers may be missing"}
+    own = set(entry["self"])
+    ours = [r for r in result["rows"] if str(r.get("facet")) in own]
+    others = [r for r in result["rows"] if str(r.get("facet")) not in own]
+    our_errors, our_n = sum(r.get("value") or 0 for r in ours), sum(r.get("n") or 0 for r in ours)
+    other_errors, other_n = sum(r.get("value") or 0 for r in others), sum(r.get("n") or 0 for r in others)
+    our_rate = our_errors / our_n * 100 if our_n else 0.0
+    other_rate = other_errors / other_n * 100 if other_n else 0.0
+    wider = (our_n > 0 and our_errors >= OUTAGE_RATE_FACTOR * flag_count and our_errors > 0
+             and other_n >= entry["min_n"] and other_errors > 0 and other_rate >= OUTAGE_RATE_FACTOR * our_rate)
+    return {"name": name, "our_errors": our_errors, "our_n": our_n, "our_rate_pct": round(our_rate, 6),
+            "other_errors": other_errors, "other_n": other_n, "other_rate_pct": round(other_rate, 6),
+            "downgraded": wider}
+
+
+def _downstream_note(entry):
+    name = entry["name"]
+    if "error" in entry:
+        if entry["error"].startswith("newrelic "):
+            return f"; downstream {name}: query {entry['error'].removeprefix('newrelic ')}, not judged"
+        return f"; downstream {name}: not judged, {entry['error']}"
+    if entry["downgraded"]:
+        return (f"; downstream {name}: other callers at {entry['other_rate_pct']:.3f}% of {entry['other_n']} calls "
+                f"vs ours {entry['our_rate_pct']:.3f}%, looks like a wider outage")
+    return f"; downstream {name}: not a wider outage"
+
+
+def errors_check(gate, since, until, *, config, query_fn, pooled=False):
     hard_cfg = config["hard"]
     exclusions = config.get("exclusions", [])
     clause = "".join(f" AND NOT ({e['where']})" for e in exclusions)
@@ -188,39 +279,73 @@ def errors_check(gate, since, until, *, config, query_fn):
                                    "has no {exclusions} placeholder")
     counted = _errors_source(gate, src, since, until, query_fn, clause)
     count = counted["value"] or 0
+    threshold = gate.get("threshold", 0)
+    if any((r.get("value") or 0) > 0 and "facet" not in r for r in counted["rows"]):
+        raise rm_common.UsageError(f"gate {gate['name']}: errors source needs a FACET on the site, rows have no facet")
     sites = sorted(str(r.get("facet")) for r in counted["rows"] if (r.get("value") or 0) > 0)
-    hard_by_sites = len(sites) >= hard_cfg["min_sites"]
+    hard_by_sites = not pooled and len(sites) >= hard_cfg["min_sites"]
     try:
-        total = run_source(gate["n_source"], since, until, query_fn=query_fn)["value"] or 0
+        denominator = run_source(gate["n_source"], since, until, query_fn=query_fn)
     except (rm_common.Unavailable, rm_common.UsageError) as error:
-        if not hard_by_sites:
+        if not hard_by_sites and (pooled or count <= threshold):
             raise
         total = None
         denominator_problem = "rejected" if isinstance(error, rm_common.UsageError) else "unavailable"
+    else:
+        total = None if denominator["capped"] else denominator["value"] or 0
+        denominator_problem = "hit its LIMIT"
+    min_rows = hard_cfg.get("min_rows_for_rate")
+    if min_rows is None and not hard_by_sites:
+        raise rm_common.UsageError(f"gate {gate['name']}: config has no hard.min_rows_for_rate")
     rate_pct = count / total * 100 if total else 0.0
-    hard = hard_by_sites or rate_pct > hard_cfg["max_rate_pct"]
+    rate_counts = min_rows is not None and total is not None and total >= min_rows
+    hard = hard_by_sites or (rate_counts and rate_pct > hard_cfg["max_rate_pct"])
+    window_was_hard = hard
+    outage = None
+    notes = ""
+    if hard and not pooled and ("old_path" in gate or "downstream" in gate):
+        outage = {"downgraded": False}
+        not_comparable = ("the flag-path error count hit its LIMIT, so it cannot be compared" if counted["capped"]
+                          else "the flag-path total is unknown, so it cannot be compared" if total is None else None)
+        if "old_path" in gate:
+            outage = _old_path_outage(gate, since, until, query_fn, clause, count, total, hard_cfg["min_sites"],
+                                      counted["capped"])
+            notes += _old_path_note(outage)
+        entries = [_downstream_outage(gate, entry, since, until, query_fn, count, not_comparable)
+                   for entry in gate.get("downstream", [])]
+        if entries:
+            outage["downstream"] = entries
+            outage["downgraded"] = outage["downgraded"] or any(e["downgraded"] for e in entries)
+            notes += "".join(_downstream_note(e) for e in entries)
+        hard = not outage["downgraded"]
+    failure_established = window_was_hard or (not pooled and count > threshold)
     excluded = []
     for e in exclusions:
         try:
             excluded_count = _errors_source(gate, src, since, until, query_fn, f" AND ({e['where']})")["value"] or 0
         except (rm_common.Unavailable, rm_common.UsageError) as error:
-            if not hard:
+            if not failure_established:
                 raise
             problem = "rejected" if isinstance(error, rm_common.UsageError) else "unavailable"
             excluded.append({"reason": e["reason"], "count": None, "error": f"newrelic {problem}: {error}"})
         else:
             excluded.append({"reason": e["reason"], "count": excluded_count})
-    threshold = gate.get("threshold", 0)
-    if hard:
+    if failure_established:
         outcome = "fail"
-    elif counted["capped"] or total == 0 or _short(total, gate.get("min_n", 0)):
+    elif counted["capped"] or total is None:
         outcome = "thin"
+    elif total == 0 or _short(total, gate.get("min_n", 0)):
+        outcome = "short"
     else:
-        outcome = "fail" if count > threshold else "pass"
+        outcome = "pass"
     detail = (f"{count} countable errors at {len(sites)} sites, flag-path total and rate unknown: "
               f"denominator query {denominator_problem}" if total is None else
               f"{count} countable errors at {len(sites)} sites, {rate_pct:.3f}% of {total} flag-path rows")
-    return _result(gate, outcome, count, threshold, total, detail, hard=hard, sites=sites, excluded=excluded)
+    extra = {}
+    if outage is not None:
+        extra["outage"] = outage
+        detail += notes
+    return _result(gate, outcome, count, threshold, total, detail, hard=hard, sites=sites, excluded=excluded, **extra)
 
 
 def wrong_host_check(gate, since, until, *, config, query_fn):
@@ -232,19 +357,53 @@ def wrong_host_check(gate, since, until, *, config, query_fn):
         raise rm_common.UsageError(f"gate {gate['name']}: wrong_host source rows need value and n (AS value, AS n)")
     over = [r for r in rows if r["n"] and (r["value"] or 0) / r["n"] > share]
     hard_hosts = [r.get("facet") for r in over if r["n"] >= min_n]
+    hosts = [{"host": r.get("facet"), "bad": r["value"] or 0, "n": r["n"]} for r in rows]
+    failing = [h for h in hosts if h["n"] and h["n"] >= min_n and h["bad"] / h["n"] > share]
+    worst = max(failing or [h for h in hosts if h["n"]], key=lambda h: (h["bad"] / h["n"], h["n"]), default=None)
+    if worst:
+        value, n = round(worst["bad"] / worst["n"], 6), worst["n"]
+        summary = (f"worst host {worst['host']}: {worst['bad']} of {worst['n']} ({value * 100:.3f}%) "
+                   f"vs threshold {share * 100:.3f}%")
+    else:
+        value, n, summary = None, None, "no host rows"
+    report = {"value": value, "threshold": share, "n": n, "hosts": hosts, "hard": bool(hard_hosts)}
     if hard_hosts:
-        return _result(gate, "fail", threshold=share, detail=f"hosts failing: {hard_hosts}", hard=True)
+        return _result(gate, "fail", **report, detail=f"{summary}; hosts failing: {hard_hosts}")
     if source["capped"] or not rows:
-        return _result(gate, "thin", threshold=share, detail="host query empty or hit its facet limit", hard=False)
+        return _result(gate, "thin", **report, detail=f"{summary}; host query empty or hit its facet limit")
     if over:
-        return _result(gate, "thin", threshold=share, detail="failing hosts below min_n", hard=False)
-    return _result(gate, "pass", threshold=share, hard=False)
+        return _result(gate, "thin", **report, detail=f"{summary}; failing hosts below min_n")
+    return _result(gate, "pass", **report, detail=summary)
 
 
-def evaluate(gate, since, until, *, step_pct, config, query_fn):
+def _share_threshold(rule, factor, expected, n):
+    """The step-derived share limit, with room for sampling noise at small n."""
+    margin = SHARE_MARGIN_SIGMAS * math.sqrt(expected * (1 - expected) / n)
+    if rule == "min_share":
+        return max(0.0, min(factor * expected, expected - margin))
+    return max(factor * expected, expected + margin, 1 / n)
+
+
+def _beyond_retention(gate, since, config, now_ms):
+    retention_days = config["newrelic"].get("retention_days", 8)
+    retention_start = (time.time() * 1000 if now_ms is None else now_ms) - retention_days * rm_common.DAY
+    if gate.get("rule") == "max_ratio_vs_baseline":
+        offset = int(gate["baseline"].get("offset_hours", 168) * rm_common.HOUR)
+        if since - offset < retention_start:
+            return _result(gate, "short", detail=f"baseline window starts before newrelic retention ({retention_days} days)")
+    if since < retention_start:
+        return _result(gate, "short", detail=f"pooled span starts before newrelic retention ({retention_days} days)")
+    return None
+
+
+def evaluate(gate, since, until, *, step_pct, config, query_fn, pooled=False, now_ms=None):
     role = gate.get("role")
+    if pooled:
+        out_of_retention = _beyond_retention(gate, since, config, now_ms)
+        if out_of_retention:
+            return out_of_retention
     if role == "errors":
-        return errors_check(gate, since, until, config=config, query_fn=query_fn)
+        return errors_check(gate, since, until, config=config, query_fn=query_fn, pooled=pooled)
     if role == "wrong_host":
         return wrong_host_check(gate, since, until, config=config, query_fn=query_fn)
     rule = gate.get("rule")
@@ -254,12 +413,18 @@ def evaluate(gate, since, until, *, step_pct, config, query_fn):
     threshold = gate.get("threshold")
     if threshold is None and not (rule in SHARE_RULES and "threshold_factor" in gate):
         raise rm_common.UsageError(f"gate {gate.get('name')}: rule {rule} needs a threshold")
+    if pooled and rule == "max_count":
+        return _result(gate, "pass", threshold=threshold, detail="counts are judged per window, not pooled")
     flag = run_source(gate["source"], since, until, query_fn=query_fn)
+    if min_n > 0 and flag["n"] is None and flag["rows"]:
+        raise rm_common.UsageError(f"gate {gate.get('name')}: min_n is set but the source returns no n (AS n)")
+    if rule == "max_count" and flag["value"] is not None and flag["value"] > threshold:
+        return _result(gate, "fail", flag["value"], threshold, flag["n"])
     if flag["capped"]:
         return _result(gate, "thin", n=flag["n"], detail="flag-path query hit its cap")
     needs_n = rule == "max_rate" or rule in SHARE_RULES
     if _short(flag["n"], min_n) or flag["value"] is None or (needs_n and not flag["n"]):
-        return _result(gate, "thin", n=flag["n"], detail=f"below min_n {min_n}")
+        return _result(gate, "short", n=flag["n"], detail=f"below min_n {min_n}")
     if rule == "max_count":
         value, ok = flag["value"], flag["value"] <= threshold
     elif rule == "max_rate":
@@ -269,14 +434,17 @@ def evaluate(gate, since, until, *, step_pct, config, query_fn):
         value = flag["value"] / flag["n"]
         if threshold is None:
             expected = step_pct / 100 * config["flag"].get("version_ceiling", 1.0)
-            threshold = gate["threshold_factor"] * expected
+            threshold = _share_threshold(rule, gate["threshold_factor"], expected, flag["n"])
         ok = value >= threshold if rule == "min_share" else value <= threshold
     else:
         other = _other_side(gate, flag, since, until, query_fn)
+        if min_n > 0 and other["n"] is None and other["rows"]:
+            raise rm_common.UsageError(f"gate {gate.get('name')}: min_n is set but the comparison source returns "
+                                       "no n (AS n)")
         if other["capped"]:
             return _result(gate, "thin", n=flag["n"], detail="comparison query hit its cap")
         if _short(other["n"], min_n) or not other["value"]:
-            return _result(gate, "thin", n=flag["n"], detail=f"comparison side below min_n {min_n} or zero",
+            return _result(gate, "short", n=flag["n"], detail=f"comparison side below min_n {min_n} or zero",
                            other_n=other["n"])
         value = flag["value"] / other["value"]
         ok = value <= threshold
@@ -290,8 +458,17 @@ def verdict(results):
         return "hard"
     if any(r["result"] == "fail" for r in results):
         return "trip"
-    if not results or any(r["result"] == "thin" for r in results):
+    if not results:
         return "thin"
+    flag_rows = [r.get("n") for r in results if r.get("role") == "errors"]
+    no_flag_rows = bool(flag_rows) and all(n == 0 for n in flag_rows)
+    thin = [r for r in results if r["result"] == "thin"]
+    if thin and not (no_flag_rows and all(r.get("role") == "wrong_host" and r.get("hosts") == [] for r in thin)):
+        return "thin"
+    if no_flag_rows:
+        return "empty"
+    if any(r["result"] == "short" for r in results):
+        return "short"
     return "clean"
 
 
@@ -301,6 +478,7 @@ def main(argv=None, *, run=subprocess.run, which=None):
     parser.add_argument("--since", type=int, required=True)
     parser.add_argument("--until", type=int, required=True)
     parser.add_argument("--step", type=float, required=True)
+    parser.add_argument("--pooled", action="store_true")
     args = parser.parse_args(argv)
     queries = []
     try:
@@ -324,7 +502,7 @@ def main(argv=None, *, run=subprocess.run, which=None):
         for g in config["gates"]:
             try:
                 results.append(evaluate(g, args.since, args.until, step_pct=args.step, config=config,
-                                        query_fn=query_for(g.get("account", "main"))))
+                                        query_fn=query_for(g.get("account", "main")), pooled=args.pooled))
             except rm_common.Unavailable as error:
                 unavailable.append(error)
                 results.append(_result(g, "thin", detail=f"newrelic unavailable: {error}"))
@@ -345,7 +523,7 @@ def main(argv=None, *, run=subprocess.run, which=None):
         return 64
     outcome = verdict(results)
     excluded = [e for r in results for e in r.get("excluded", [])]
-    rm_common.emit({"verdict": outcome, "since": args.since, "until": args.until, "results": results,
+    rm_common.emit({"verdict": outcome, "since": args.since, "until": args.until, "pooled": args.pooled, "results": results,
                     "excluded": excluded, "config_errors": [str(e) for e in rejected], "queries": queries},
                    f"{outcome}: {sum(r['result'] == 'pass' for r in results)}/{len(results)} gates passed")
     return EXIT[outcome]

@@ -269,7 +269,14 @@ The scheduled pass. For each rollout this session holds the lease on:
    checked against the step in force. Record any window that cannot be
    checked (for example past New Relic retention) as uncovered.
 4. Write the check report. A trip or hard failure notifies the user
-   immediately (section 10); a hard failure under the grant goes to `off`.
+   immediately (section 10); a hard failure under the grant goes to `off`
+   when it comes from a window's own check.
+   When any check since the flip is `short` or `empty` and a window has ended since the
+   newest pooled check, run the pooled check (`nr_gate.py --pooled` from the
+   flip, or from approval for an adopted step, to the last window end) and
+   record it with `record-pooled`. A pooled trip or hard opens a trip,
+   notifies the user and never runs `off`; exit 66 skips the pooled check
+   for this tick.
 5. Ask `policy.py` whether an automatic step is allowed now. If yes, run
    `step`. If the next step needs the user's go and its preconditions are
    met, ask for the go once, with evidence and the case against.
@@ -349,9 +356,11 @@ it decided in the check report.
    error matches a downstream exclusion in the config. An exclusion is
    added only after showing the same error on routes that never read the
    flag in the same hours; every excluded 500 is listed with its reason.
-   Wrong-host backstop: 503s or network errors above half of the flag
-   path's calls to one host in an interval give a `hard` verdict (a wrong
-   host fails everything).
+   Wrong-host backstop: 503s or network errors above half of the calls to
+   one host in an interval give a `hard` verdict (a wrong host fails
+   everything). The gate lists only hosts that the new path calls and the
+   old path does not, so every call it counts is the new path's; a host
+   both paths call is judged by the error and latency gates instead.
 2. **Latency against a like-for-like baseline.** Flag-path p95 in the
    window against the same sites' control-path p95 at the same weekday and
    hour a week earlier, n ≥ 50 each side (thresholds from the plan;
@@ -378,8 +387,14 @@ exists.
 
 `nr_gate.py` supports a small closed set: `max_count`, `max_rate`
 (per 1,000 or percent), `max_ratio_vs_baseline`, `max_ratio_vs_control`,
-`min_share` / `max_share`. Each takes `min_n`. Below `min_n` the rule is
-`thin`, not clean and not tripped.
+`min_share` / `max_share`. Each takes `min_n`. Below `min_n`, or with no
+rows, the rule is `short`: too few rows to judge the window, and nothing
+failed in it. A `max_count` value above its threshold fails at any n, and
+so does an error count above the core gate's threshold. A share limit
+derived from the step (`threshold_factor`) widens by 3 standard deviations
+of sampling noise, and a `max_share` limit is never below one bucket, so a
+small population at a low step does not fail on chance alone; an absolute
+`threshold` is used as written.
 
 ### 6.4 Cohort and leak check
 
@@ -393,8 +408,10 @@ plan threshold (3% by default; cached flag values cause a little).
 |---|---|---|
 | `clean` | every rule passed with enough data, no cap hit | 0 |
 | `trip` | a rule failed; report "RULE TRIPPED", the user decides | 1 |
-| `hard` | countable 500s at 2+ sites, or above 0.1% of flag-path rows in an interval, or the wrong-host backstop | 2 |
-| `thin` | data too thin or a query capped; not clean, not a trip | 3 |
+| `hard` | countable 500s at 2+ sites, or above 0.1% of flag-path rows in an interval with at least `hard.min_rows_for_rate` flag-path rows (required in every config, 1,000 proposed), or the wrong-host backstop; an errors gate's `hard` drops to `trip` when its `old_path` shows the same errors at half its rate or more, or a `downstream` API fails for other callers at half this service's rate or more and its failures account for at least half the flag-path errors | 2 |
+| `thin` | a query capped, New Relic unavailable, a wrong-host result it cannot judge (an empty wrong-host result in an `empty` window is expected, not `thin`), or no gates; not clean, not a trip | 3 |
+| `short` | nothing failed, and a rule had fewer rows than `min_n`; the window counts as checked, and the step needs a clean pooled check (section 7) | 4 |
+| `empty` | nothing failed or capped, and every errors gate counted 0 flag-path rows (new path dark, or no New Relic ingest); the window counts as checked, never as clean or short, and no automatic step follows it: the session tells ingest from dark with one service-wide count and asks the user | 5 |
 | — | config or usage error | 64 |
 | — | newrelic CLI or account unavailable | 66 |
 
@@ -405,7 +422,8 @@ re-approves. `rollout_state.py record-check` stores the script verdict
 and, when the session's differs, the session verdict with its reason,
 beside it and never in its place: a script `trip` or `hard` always opens
 a trip, and `off` under the grant acts on a script `hard` whatever the
-session says. The session never upgrades `thin` to `clean`.
+session says. The session never upgrades `thin`, `short` or `empty` to
+`clean`, nor `thin` or `empty` to `short`.
 
 ### 6.6 NRQL rules the scripts enforce
 
@@ -439,9 +457,17 @@ prints each condition and its value:
 6. The dwell for the current step has passed since the step's flip time.
 7. Every window since the flip time is checked (no uncovered window);
    for an adopted rung, since plan approval, as nothing watched it before,
-   the last check covering at least one full cadence interval is `clean`,
-   and that check ended within the last two cadence intervals.
+   the last check covering at least one full cadence interval is `clean`
+   or `short` (an `empty` one blocks), as is the newest check since the flip
+   of any length, and that full check ended within the last two cadence
+   intervals.
 8. Now is inside `step_window_utc` on a `step_days` day.
+9. When any check since the flip is `short` or `empty`, a pooled check (`nr_gate.py
+   --pooled` over the whole step, recorded with `rollout_state.py
+   record-pooled`) that starts at the flip (or at or before plan approval,
+   for an adopted rung) and ends at or after the newest check is
+   `clean`. A pooled `trip` or `hard` opens a trip; it never runs a
+   flag-off under the grant.
 
 Anything else asks the user. A gate or threshold change after approval
 changes the config hash, which blocks automatic steps until the user
@@ -491,7 +517,8 @@ re-approves.
 ## 9. Flag-off grant
 
 Default in every plan, strikable per flag at approval: the skill runs
-`off` without waiting only on a `hard` verdict. The grant acts only while
+`off` without waiting only on a `hard` verdict from a window's own check; a
+pooled check's `hard` never runs it. The grant acts only while
 a session is ticking the rollout; `plan.md` says so in its own line. Latency, extras,
 cohort and one-site trips are report-only. Re-enabling needs the user's
 go. For `app` flags the plan states that a flag-off reaches devices only
@@ -501,8 +528,9 @@ which is a planned step that needs the user's go.
 
 ## 10. Reporting
 
-- Each check: a report file whose first line is `clean`, `thin`,
-  `RULE TRIPPED` or `HARD FAILURE`. It also has the window, the n per
+- Each check: a report file whose first line is `clean`, `thin`, `short`,
+  `EMPTY: no flag-path traffic` (then `ingest` or `dark`), `RULE TRIPPED`
+  or `HARD FAILURE`. It also has the window, the n per
   side, the numbers per rule, excluded 500s with reasons, uncovered
   windows and the queries as run.
 - In the session: one line per rollout per tick; full detail only when not
@@ -541,9 +569,9 @@ on stdout and a short human line on stderr.
 |---|---|
 | `ld_state.py --config <c>` | prints normalised state: on, version, moving part weights, every rule (id, description, clauses, serve), targets, prerequisites. Read-only. |
 | `ld_step.py step --folder <f> --to <pct> --expect-version <v> --comment <text> --how auto\|go\|off [--quote <text>] [--owner-id <id>] [--environment <env>]` | snapshots the flag, refuses if the live version differs from `--expect-version`; for `auto` and `go` also when it differs from `state.flag_version` or the moving part's weights differ from `flag_weights`. Enforces step authority itself: an `auto` or `go` step on the config's environment needs `--owner-id` equal to the lease owner in `state.json`, else it refuses (an `off` step and a `--environment` write skip the lease check); `go` needs the user's quote; `auto` re-runs the section 7 policy and accepts only its next rung, and refuses a moving part that serves a fixed variation (`go` and `off` convert it into a rollout). Sends one semantic patch (`updateFallthroughVariationOrRollout` or `updateRuleVariationOrRollout`, keeping context kind and bucket-by), re-reads, asserts version +1 and only the moving part changed, then updates `state.json` under a lock (section 12.1). The guard is read-compare-write, so a change landing between read and write shows up in the post-write assert. Exit 0 done, 1 refused (nothing written), 2 the flag may have changed and something is wrong; its result says `assert failed`, `verified, not saved` or `unknown` (a failed write whose re-read also failed); report at once. 64 usage, 66 ldcli unavailable. `ld_step.py init --folder <f> --quote <text>` runs the step-0 sequence of section 5.1. `--environment` points either at a test environment. |
-| `ld_served.py --config <c> [--sample <n>]` | evaluates internal, excluded and sampled ordinary contexts, each built with the `bucket_by` attribute and every attribute the flag's rule clauses read; prints each context's served value and reason; compares the share of sampled contexts that reach the moving part with the step within a binomial tolerance. A context missing an attribute a clause reads is a config error (64). Exit 0 as expected, 1 not. |
-| `nr_gate.py --config <c> --since <ms> --until <ms> --step <pct>` | runs the gates with section 6.6 rules against the step in force for that window; prints per-rule results and the verdict; exit per 6.5. Never touches LaunchDarkly. |
-| `rollout_state.py <sub> --folder <f>` | `init`, `approve` (quote and hashes), `calibrate` (quote, re-binds hashes), `windows` (due windows from `last_end`, each `[start, end, step]`), `record-check`, `record-uncovered`, `adopt-baseline`, `lease claim\|refresh\|release`, `open-trip`, `resolve-trip`, `finish`. Coverage is reported by `policy.py`. Every read-modify-write runs under the lock of section 12.1; a held lock exits 1. Atomic writes (temp file + rename, retry on Windows sharing errors). |
+| `ld_served.py --config <c> [--sample <n>] [--max-seconds <s>]` | evaluates internal, excluded and sampled ordinary contexts, each built with the `bucket_by` attribute and every attribute the flag's rule clauses read; prints each context's served value and reason; compares the share of sampled contexts that reach the moving part with the step within a binomial tolerance. A context missing an attribute a clause reads is a config error (64). Evaluate calls are paced (`contexts.min_call_interval_seconds`, default 1 s) and a rate-limited call is retried with backoff; when LaunchDarkly keeps refusing, a CLI call fails, or the run reaches its time limit (default 540 s, so it ends inside a 10-minute tool call), it prints what it evaluated with `"complete": false`, the count evaluated and the reason, never a pass: exit 1 if a context it got to was already wrong, else 66. Exit 0 as expected, 1 not. |
+| `nr_gate.py --config <c> --since <ms> --until <ms> --step <pct> [--pooled]` | runs the gates with section 6.6 rules against the step in force for that window; prints per-rule results and the verdict; exit per 6.5. `--pooled` judges a whole step (section 7 condition 9): errors gates use only the rate prong and `max_count` gates pass. Never touches LaunchDarkly. |
+| `rollout_state.py <sub> --folder <f>` | `init`, `approve` (quote and hashes), `calibrate` (quote, re-binds hashes), `windows` (due windows from `last_end`, each `[start, end, step]`), `record-check`, `record-pooled` (a check over the whole step, section 7), `record-uncovered`, `adopt-baseline`, `lease claim\|refresh\|release`, `open-trip`, `resolve-trip`, `finish`, and `validate-config`, which lists every problem in `config.json` and needs no state file. Coverage is reported by `policy.py`. Every read-modify-write runs under the lock of section 12.1; a held lock exits 1. Atomic writes (temp file + rename, retry on Windows sharing errors). |
 | `policy.py --folder <f> --now <ms> --live-version <v>` | section 7; exit 0 allowed, 1 not allowed (prints why). |
 | `watchdog.py check\|install\|uninstall [--registry <dir>] [--now <ms>]` | section 8.1. `check` exits 1 when it raised a new stale alert, 0 otherwise (a rollout still stale after its first alert, or a recovery notice); a `--registry` that is not a folder is 64. A rollout with no lease or an unreadable state counts as stale. The notifier is an injected callable so tests send nothing. |
 

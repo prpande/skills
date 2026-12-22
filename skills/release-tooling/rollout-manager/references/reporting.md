@@ -7,6 +7,8 @@ colons, which Windows filenames refuse.
 
 The first line is exactly one of:
 - `clean`
+- `short`
+- `EMPTY: no flag-path traffic` (then `ingest` or `dark`, see `modes/tick.md`)
 - `thin`
 - `RULE TRIPPED`
 - `HARD FAILURE`
@@ -22,6 +24,9 @@ Then:
   the flip, both with their n;
 - the queries exactly as `nr_gate.py` printed them.
 
+A pooled check's report, `checks/pooled-<end epoch ms>.md`, has the same
+shape over the span from the flip.
+
 ## In the session
 
 - **One line per rollout per tick**, for example
@@ -34,6 +39,8 @@ Then:
 
 Send one, under 200 characters and naming the flag, for:
 - a `trip` or `hard` verdict;
+- the first `empty` window since the step's flip, or since the last window
+  with flag-path rows;
 - any flag-off;
 - any step;
 - an outside change to the flag;
@@ -59,5 +66,6 @@ exclusion:
 
 ## Slack
 
-Draft only when the user asks, and only to the user's own outbox. Never post
-elsewhere.
+Draft only when the user asks, and only to the user's own outbox, handed over
+the way the user's outbox rule says (a draft ledger such as `orch outbox add`
+when the rule names one). Never post elsewhere.
